@@ -1,8 +1,8 @@
 diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
-index 7ea87e8..71c2a4b 100644
+index 7ea87e8..46b36bf 100644
 --- a/app/src/main/AndroidManifest.xml
 +++ b/app/src/main/AndroidManifest.xml
-@@ -175,6 +175,16 @@
+@@ -175,6 +175,25 @@
  
          <!-- Services -->
  
@@ -13,6 +13,15 @@ index 7ea87e8..71c2a4b 100644
 +            android:exported="true">
 +            <intent-filter>
 +                <action android:name="android.telecom.ConnectionService" />
++            </intent-filter>
++        </service>
++
++        <service
++            android:name=".telecom.nativecall.LinphoneCallRedirectionService"
++            android:permission="android.permission.BIND_CALL_REDIRECTION_SERVICE"
++            android:exported="true">
++            <intent-filter>
++                <action android:name="android.telecom.CallRedirectionService" />
 +            </intent-filter>
 +        </service>
 +
@@ -114,6 +123,105 @@ index 1a879b2..7e19d2c 100644
          telecomManager.onCoreStopped(core)
          notificationsManager.onCoreStopped(core)
      }
+diff --git a/app/src/main/java/org/linphone/notifications/NotificationsManager.kt b/app/src/main/java/org/linphone/notifications/NotificationsManager.kt
+index 96b45af..143cdd0 100644
+--- a/app/src/main/java/org/linphone/notifications/NotificationsManager.kt
++++ b/app/src/main/java/org/linphone/notifications/NotificationsManager.kt
+@@ -212,23 +212,50 @@ class NotificationsManager
+             Log.i("$TAG Call state changed: [$currentState]")
+             when (currentState) {
+                 Call.State.IncomingReceived, Call.State.IncomingEarlyMedia -> {
+-                    Log.i(
+-                        "$TAG Showing incoming call notification for [${call.remoteAddress.asStringUriOnly()}]"
+-                    )
+-                    showCallNotification(call, true)
++                    if (coreContext.nativeDialerTelecomManager.isCallManagedByNativeTelecom(call)) {
++                        Log.i(
++                            "$TAG Incoming call [${call.remoteAddress.asStringUriOnly()}] is managed by native ConnectionService, suppressing duplicate Linphone notification"
++                        )
++                        if (!inCallServiceForegroundNotificationPublished) {
++                            showDummyNotificationForCallService()
++                        }
++                    } else {
++                        Log.i(
++                            "$TAG Showing incoming call notification for [${call.remoteAddress.asStringUriOnly()}]"
++                        )
++                        showCallNotification(call, true)
++                    }
+                 }
+                 Call.State.OutgoingInit -> {
+-                    Log.i(
+-                        "$TAG Showing outgoing call notification for [${call.remoteAddress.asStringUriOnly()}]"
+-                    )
+-                    showCallNotification(call, false)
++                    if (coreContext.nativeDialerTelecomManager.isCallManagedByNativeTelecom(call)) {
++                        Log.i(
++                            "$TAG Outgoing call [${call.remoteAddress.asStringUriOnly()}] is managed by native ConnectionService, suppressing duplicate Linphone notification"
++                        )
++                        if (!inCallServiceForegroundNotificationPublished) {
++                            showDummyNotificationForCallService()
++                        }
++                    } else {
++                        Log.i(
++                            "$TAG Showing outgoing call notification for [${call.remoteAddress.asStringUriOnly()}]"
++                        )
++                        showCallNotification(call, false)
++                    }
+                 }
+                 Call.State.Connected -> {
+-                    Log.i(
+-                        "$TAG Updating incoming call notification to active call for [${call.remoteAddress.asStringUriOnly()}]"
+-                    )
+                     currentlyRingingCallRemoteAddress = null
+-                    showCallNotification(call, false)
++                    if (coreContext.nativeDialerTelecomManager.isCallManagedByNativeTelecom(call)) {
++                        Log.i(
++                            "$TAG Connected call [${call.remoteAddress.asStringUriOnly()}] is managed by native ConnectionService, keeping dummy foreground notification"
++                        )
++                        if (!inCallServiceForegroundNotificationPublished) {
++                            showDummyNotificationForCallService()
++                        }
++                    } else {
++                        Log.i(
++                            "$TAG Updating incoming call notification to active call for [${call.remoteAddress.asStringUriOnly()}]"
++                        )
++                        showCallNotification(call, false)
++                    }
+                 }
+                 Call.State.StreamsRunning -> {
+                     val notifiable = getNotifiableForCall(call)
+@@ -303,6 +330,9 @@ class NotificationsManager
+ 
+             val call = core.currentCall ?: core.calls.firstOrNull()
+             if (call != null) {
++                if (coreContext.nativeDialerTelecomManager.isCallManagedByNativeTelecom(call)) {
++                    return
++                }
+                 Log.i("$TAG Audio device changed, updating call [${call.remoteAddress.asStringUriOnly()}] notification")
+                 val notifiable = getNotifiableForCall(call)
+                 updateCallNotification(notifiable, call, null)
+@@ -583,10 +613,17 @@ class NotificationsManager
+         coreContext.postOnCoreThread { core ->
+             if (core.callsNb >= 1 && currentInCallServiceNotificationId == -1) {
+                 val call = core.currentCall ?: core.calls.first()
+-                Log.i(
+-                    "$TAG At least one call is running and no foreground Service notification was found, starting it using call [${call.remoteAddress.asStringUriOnly()}]"
+-                )
+-                showCallNotification(call, LinphoneUtils.isCallIncoming(call.state))
++                if (coreContext.nativeDialerTelecomManager.isCallManagedByNativeTelecom(call)) {
++                    Log.i(
++                        "$TAG At least one call is managed by native ConnectionService, starting dummy foreground notification"
++                    )
++                    showDummyNotificationForCallService()
++                } else {
++                    Log.i(
++                        "$TAG At least one call is running and no foreground Service notification was found, starting it using call [${call.remoteAddress.asStringUriOnly()}]"
++                    )
++                    showCallNotification(call, LinphoneUtils.isCallIncoming(call.state))
++                }
+             }
+         }
+     }
 diff --git a/app/src/main/java/org/linphone/telecom/TelecomManager.kt b/app/src/main/java/org/linphone/telecom/TelecomManager.kt
 index 331945c..eabfece 100644
 --- a/app/src/main/java/org/linphone/telecom/TelecomManager.kt
@@ -129,9 +237,473 @@ index 331945c..eabfece 100644
                  if (isEnabled) {
                      onCallCreated(call)
                  }
+diff --git a/app/src/main/java/org/linphone/telecom/nativecall/EdgeGestureOverlayManager.kt b/app/src/main/java/org/linphone/telecom/nativecall/EdgeGestureOverlayManager.kt
+new file mode 100644
+index 0000000..08ed0ea
+--- /dev/null
++++ b/app/src/main/java/org/linphone/telecom/nativecall/EdgeGestureOverlayManager.kt
+@@ -0,0 +1,391 @@
++/*
++ * Copyright (c) 2010-2026 Belledonne Communications SARL.
++ *
++ * This file is part of linphone-android
++ * (see https://www.linphone.org).
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program. If not, see <http://www.gnu.org/licenses/>.
++ */
++package org.linphone.telecom.nativecall
++
++import android.annotation.SuppressLint
++import android.content.Context
++import android.graphics.Color
++import android.graphics.PixelFormat
++import android.graphics.PointF
++import android.os.Build
++import android.os.Handler
++import android.os.Looper
++import android.os.SystemClock
++import android.os.VibrationEffect
++import android.os.Vibrator
++import android.os.VibratorManager
++import android.provider.Settings
++import android.util.DisplayMetrics
++import android.view.ContextThemeWrapper
++import android.view.Gravity
++import android.view.LayoutInflater
++import android.view.MotionEvent
++import android.view.View
++import android.view.WindowManager
++import android.widget.TextView
++import kotlin.math.abs
++import kotlin.math.hypot
++import org.linphone.R
++import org.linphone.core.tools.Log
++
++class EdgeGestureOverlayManager(
++    private val context: Context,
++    private val nativeDialerTelecomManager: NativeDialerTelecomManager
++) {
++    companion object {
++        private const val TAG = "[Edge L Gesture]"
++        private const val PREFS_NAME = "linphone_native_dialer_prefs"
++        private const val PREF_EDGE_L_ENABLED = "edge_l_gesture_enabled"
++
++        private const val ZONE_WIDTH_DP = 20
++        private const val ZONE_HEIGHT_DP = 160
++        private const val ZONE_Y_FRACTION = 0.22f
++        private const val PREVIEW_DURATION_MS = 2_000L
++
++        private const val MAX_GESTURE_DURATION_MS = 1_800L
++        private const val MIN_TOTAL_PATH_DP = 80f
++        private const val MIN_LEG_DP = 42f
++        private const val MAX_ABS_COS_ANGLE = 0.55f
++
++        private const val VIBRATE_MS = 35L
++        private const val COUNTDOWN_INTERVAL_MS = 500L
++    }
++
++    private val prefs by lazy {
++        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
++    }
++
++    private val windowManager: WindowManager? by lazy {
++        context.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
++    }
++
++    private val mainHandler = Handler(Looper.getMainLooper())
++
++    private var hotZoneView: View? = null
++    private var armedPillView: View? = null
++    private var armedLabelView: TextView? = null
++
++    private val hidePreviewRunnable = Runnable {
++        hotZoneView?.setBackgroundColor(Color.TRANSPARENT)
++    }
++
++    private val countdownRunnable = object : Runnable {
++        override fun run() {
++            val remainingMs = nativeDialerTelecomManager.remainingArmedMs()
++            if (remainingMs <= 0L) {
++                hideArmedPill()
++                return
++            }
++            val remainingSec = ((remainingMs + 999L) / 1000L).toInt().coerceAtLeast(1)
++            armedLabelView?.text = context.getString(R.string.edge_l_armed_label_format, remainingSec)
++            mainHandler.postDelayed(this, COUNTDOWN_INTERVAL_MS)
++        }
++    }
++
++    fun isEnabled(): Boolean {
++        return prefs.getBoolean(PREF_EDGE_L_ENABLED, false)
++    }
++
++    fun setEnabled(enabled: Boolean, showPreview: Boolean = true): Boolean {
++        if (enabled && !Settings.canDrawOverlays(context)) {
++            Log.w("$TAG Cannot enable edge L-gesture: overlay permission missing")
++            return false
++        }
++        prefs.edit().putBoolean(PREF_EDGE_L_ENABLED, enabled).apply()
++        if (enabled) {
++            attachHotZone()
++            if (showPreview) {
++                flashZonePreview()
++            }
++        } else {
++            nativeDialerTelecomManager.disarmOutgoingRedirect()
++            detachAll()
++        }
++        return true
++    }
++
++    fun syncWithPreference() {
++        if (isEnabled() && Settings.canDrawOverlays(context)) {
++            attachHotZone()
++        } else {
++            detachAll()
++        }
++    }
++
++    fun flashZonePreview() {
++        val view = hotZoneView ?: return
++        mainHandler.removeCallbacks(hidePreviewRunnable)
++        view.setBackgroundResource(R.drawable.bg_edge_l_zone_preview)
++        mainHandler.postDelayed(hidePreviewRunnable, PREVIEW_DURATION_MS)
++    }
++
++    fun onRedirectConsumed() {
++        hideArmedPill()
++    }
++
++    fun detachAll() {
++        mainHandler.removeCallbacks(hidePreviewRunnable)
++        hideArmedPill()
++        removeHotZone()
++    }
++
++    @SuppressLint("ClickableViewAccessibility")
++    private fun attachHotZone() {
++        if (hotZoneView != null) return
++        if (!Settings.canDrawOverlays(context)) return
++        val wm = windowManager ?: return
++
++        val (_, screenHeight) = getScreenBounds()
++        val zoneView = View(context).apply {
++            setBackgroundColor(Color.TRANSPARENT)
++        }
++        val params = WindowManager.LayoutParams(
++            dpToPx(ZONE_WIDTH_DP),
++            dpToPx(ZONE_HEIGHT_DP),
++            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
++            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
++                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
++            PixelFormat.TRANSLUCENT
++        ).apply {
++            gravity = Gravity.TOP or Gravity.END
++            x = 0
++            y = (screenHeight * ZONE_Y_FRACTION).toInt()
++        }
++
++        val points = ArrayList<PointF>(64)
++        var gestureStartMs = 0L
++
++        zoneView.setOnTouchListener { _, event ->
++            when (event.actionMasked) {
++                MotionEvent.ACTION_DOWN -> {
++                    points.clear()
++                    gestureStartMs = SystemClock.elapsedRealtime()
++                    points.add(PointF(event.rawX, event.rawY))
++                    true
++                }
++                MotionEvent.ACTION_MOVE -> {
++                    if (points.size < 128) {
++                        points.add(PointF(event.rawX, event.rawY))
++                    }
++                    true
++                }
++                MotionEvent.ACTION_UP -> {
++                    points.add(PointF(event.rawX, event.rawY))
++                    val durationMs = SystemClock.elapsedRealtime() - gestureStartMs
++                    if (durationMs <= MAX_GESTURE_DURATION_MS && isRightEdgeLGesture(points)) {
++                        onLGestureRecognized()
++                    }
++                    points.clear()
++                    true
++                }
++                MotionEvent.ACTION_CANCEL -> {
++                    points.clear()
++                    true
++                }
++                else -> false
++            }
++        }
++
++        try {
++            wm.addView(zoneView, params)
++            hotZoneView = zoneView
++            Log.i("$TAG Attached invisible right-edge L-gesture zone")
++        } catch (e: Exception) {
++            Log.e("$TAG Failed to attach right-edge L-gesture zone: $e")
++        }
++    }
++
++    private fun removeHotZone() {
++        val view = hotZoneView ?: return
++        hotZoneView = null
++        try {
++            windowManager?.removeViewImmediate(view)
++        } catch (e: Exception) {
++            Log.w("$TAG Error removing right-edge L-gesture zone: $e")
++        }
++    }
++
++    private fun onLGestureRecognized() {
++        vibrateShort()
++        if (nativeDialerTelecomManager.isOutgoingRedirectArmed()) {
++            Log.i("$TAG L-gesture toggled armed state OFF")
++            nativeDialerTelecomManager.disarmOutgoingRedirect()
++            hideArmedPill()
++        } else {
++            Log.i("$TAG L-gesture recognized, arming Linphone outgoing redirect")
++            nativeDialerTelecomManager.armOutgoingRedirect()
++            showArmedPill()
++        }
++    }
++
++    private fun showArmedPill() {
++        if (!Settings.canDrawOverlays(context)) return
++        val wm = windowManager ?: return
++
++        if (armedPillView == null) {
++            val themedContext = ContextThemeWrapper(context, R.style.Theme_Linphone)
++            val pill = LayoutInflater.from(themedContext).inflate(
++                R.layout.view_edge_l_armed_pill,
++                null
++            )
++            armedLabelView = pill.findViewById(R.id.edge_l_armed_label)
++            pill.setOnClickListener {
++                nativeDialerTelecomManager.disarmOutgoingRedirect()
++                hideArmedPill()
++            }
++
++            val (_, screenHeight) = getScreenBounds()
++            val params = WindowManager.LayoutParams(
++                WindowManager.LayoutParams.WRAP_CONTENT,
++                WindowManager.LayoutParams.WRAP_CONTENT,
++                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
++                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
++                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
++                PixelFormat.TRANSLUCENT
++            ).apply {
++                gravity = Gravity.TOP or Gravity.END
++                x = dpToPx(12)
++                y = (screenHeight * ZONE_Y_FRACTION).toInt()
++            }
++
++            try {
++                wm.addView(pill, params)
++                armedPillView = pill
++            } catch (e: Exception) {
++                Log.e("$TAG Failed to attach armed countdown pill: $e")
++                return
++            }
++        }
++
++        mainHandler.removeCallbacks(countdownRunnable)
++        mainHandler.post(countdownRunnable)
++    }
++
++    private fun hideArmedPill() {
++        mainHandler.removeCallbacks(countdownRunnable)
++        val view = armedPillView ?: return
++        armedPillView = null
++        armedLabelView = null
++        try {
++            windowManager?.removeViewImmediate(view)
++        } catch (e: Exception) {
++            Log.w("$TAG Error removing armed countdown pill: $e")
++        }
++    }
++
++    private fun isRightEdgeLGesture(points: List<PointF>): Boolean {
++        if (points.size < 4) return false
++
++        var totalPath = 0f
++        for (i in 1 until points.size) {
++            totalPath += hypot(
++                points[i].x - points[i - 1].x,
++                points[i].y - points[i - 1].y
++            )
++        }
++        val minTotalPathPx = dpToPxFloat(MIN_TOTAL_PATH_DP)
++        if (totalPath < minTotalPathPx) return false
++
++        val start = points.first()
++        val end = points.last()
++        val chordDx = end.x - start.x
++        val chordDy = end.y - start.y
++        val chordLen = hypot(chordDx, chordDy)
++        if (chordLen < dpToPxFloat(MIN_LEG_DP)) return false
++
++        // Corner point = point farthest from start->end chord
++        var cornerIdx = -1
++        var maxDist = -1f
++        for (i in 1 until points.lastIndex) {
++            val p = points[i]
++            val area2 = abs(chordDy * p.x - chordDx * p.y + end.x * start.y - end.y * start.x)
++            val dist = area2 / chordLen
++            if (dist > maxDist) {
++                maxDist = dist
++                cornerIdx = i
++            }
++        }
++        if (cornerIdx <= 0 || cornerIdx >= points.lastIndex) return false
++
++        val corner = points[cornerIdx]
++        val v1x = corner.x - start.x
++        val v1y = corner.y - start.y
++        val v2x = end.x - corner.x
++        val v2y = end.y - corner.y
++
++        val len1 = hypot(v1x, v1y)
++        val len2 = hypot(v2x, v2y)
++        val minLegPx = dpToPxFloat(MIN_LEG_DP)
++        if (len1 < minLegPx || len2 < minLegPx) return false
++
++        // Must be roughly perpendicular (~90 deg bend)
++        val cosTheta = (v1x * v2x + v1y * v2y) / (len1 * len2)
++        if (abs(cosTheta) > MAX_ABS_COS_ANGLE) return false
++
++        // Accept Down-then-Left (standard L on right edge) OR Left-then-Down
++        val downThenLeft = (v1y > 0f && abs(v1y) > abs(v1x)) &&
++            (v2x < 0f && abs(v2x) > abs(v2y))
++        val leftThenDown = (v1x < 0f && abs(v1x) > abs(v1y)) &&
++            (v2y > 0f && abs(v2y) > abs(v2x))
++
++        return downThenLeft || leftThenDown
++    }
++
++    private fun vibrateShort() {
++        try {
++            val vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
++                val vm = context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager
++                vm?.defaultVibrator
++            } else {
++                @Suppress("DEPRECATION")
++                context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
++            }
++            vibrator?.vibrate(
++                VibrationEffect.createOneShot(VIBRATE_MS, VibrationEffect.DEFAULT_AMPLITUDE)
++            )
++        } catch (e: Exception) {
++            Log.w("$TAG Haptic feedback failed: $e")
++        }
++    }
++
++    private fun getScreenBounds(): Pair<Int, Int> {
++        val wm = windowManager ?: return Pair(
++            context.resources.displayMetrics.widthPixels,
++            context.resources.displayMetrics.heightPixels
++        )
++        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
++            val bounds = wm.currentWindowMetrics.bounds
++            Pair(bounds.width(), bounds.height())
++        } else {
++            val dm = DisplayMetrics()
++            @Suppress("DEPRECATION")
++            wm.defaultDisplay.getMetrics(dm)
++            Pair(dm.widthPixels, dm.heightPixels)
++        }
++    }
++
++    private fun dpToPx(dp: Int): Int {
++        return (dp * context.resources.displayMetrics.density + 0.5f).toInt()
++    }
++
++    private fun dpToPxFloat(dp: Float): Float {
++        return dp * context.resources.displayMetrics.density
++    }
++}
+diff --git a/app/src/main/java/org/linphone/telecom/nativecall/LinphoneCallRedirectionService.kt b/app/src/main/java/org/linphone/telecom/nativecall/LinphoneCallRedirectionService.kt
+new file mode 100644
+index 0000000..a6341be
+--- /dev/null
++++ b/app/src/main/java/org/linphone/telecom/nativecall/LinphoneCallRedirectionService.kt
+@@ -0,0 +1,61 @@
++/*
++ * Copyright (c) 2010-2026 Belledonne Communications SARL.
++ *
++ * This file is part of linphone-android
++ * (see https://www.linphone.org).
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program. If not, see <http://www.gnu.org/licenses/>.
++ */
++package org.linphone.telecom.nativecall
++
++import android.net.Uri
++import android.os.Build
++import android.telecom.CallRedirectionService
++import android.telecom.PhoneAccountHandle
++import androidx.annotation.RequiresApi
++import org.linphone.LinphoneApplication.Companion.coreContext
++import org.linphone.core.tools.Log
++
++@RequiresApi(Build.VERSION_CODES.Q)
++class LinphoneCallRedirectionService : CallRedirectionService() {
++    companion object {
++        private const val TAG = "[Linphone Call Redirection]"
++    }
++
++    override fun onPlaceCall(
++        handle: Uri,
++        initialPhoneAccount: PhoneAccountHandle,
++        allowInteractiveResponse: Boolean
++    ) {
++        val nativeManager = coreContext.nativeDialerTelecomManager
++        val linphoneHandle = nativeManager.phoneAccountHandle()
++
++        if (initialPhoneAccount == linphoneHandle) {
++            placeCallUnmodified()
++            return
++        }
++
++        if (nativeManager.consumeArmedOutgoingRedirect()) {
++            Log.i("$TAG L-gesture armed, redirecting outgoing call [$handle] to Linphone")
++            try {
++                redirectCall(handle, linphoneHandle, false)
++            } catch (e: Exception) {
++                Log.e("$TAG redirectCall failed, falling back to unmodified call: $e")
++                placeCallUnmodified()
++            }
++        } else {
++            placeCallUnmodified()
++        }
++    }
++}
 diff --git a/app/src/main/java/org/linphone/telecom/nativecall/LinphoneConnectionService.kt b/app/src/main/java/org/linphone/telecom/nativecall/LinphoneConnectionService.kt
 new file mode 100644
-index 0000000..915072a
+index 0000000..bb58e37
 --- /dev/null
 +++ b/app/src/main/java/org/linphone/telecom/nativecall/LinphoneConnectionService.kt
 @@ -0,0 +1,159 @@
@@ -460,10 +1032,10 @@ index 0000000..c1771fd
 +}
 diff --git a/app/src/main/java/org/linphone/telecom/nativecall/NativeDialerTelecomManager.kt b/app/src/main/java/org/linphone/telecom/nativecall/NativeDialerTelecomManager.kt
 new file mode 100644
-index 0000000..da31d00
+index 0000000..717210d
 --- /dev/null
 +++ b/app/src/main/java/org/linphone/telecom/nativecall/NativeDialerTelecomManager.kt
-@@ -0,0 +1,297 @@
+@@ -0,0 +1,412 @@
 +/*
 + * Copyright (c) 2010-2026 Belledonne Communications SARL.
 + *
@@ -485,12 +1057,15 @@ index 0000000..da31d00
 + */
 +package org.linphone.telecom.nativecall
 +
++import android.app.role.RoleManager
 +import android.content.ComponentName
 +import android.content.Context
 +import android.content.Intent
 +import android.graphics.drawable.Icon
 +import android.net.Uri
++import android.os.Build
 +import android.os.Bundle
++import android.os.SystemClock
 +import android.provider.Settings
 +import android.telecom.DisconnectCause
 +import android.telecom.PhoneAccount
@@ -513,17 +1088,23 @@ index 0000000..da31d00
 +        private const val TAG = "[Native Dialer Telecom]"
 +        const val ACCOUNT_ID = "linphone_sip_provider"
 +        const val EXTRA_LINPHONE_CALL_ID = "org.linphone.telecom.EXTRA_LINPHONE_CALL_ID"
++        const val ARM_DURATION_MS = 20_000L
 +    }
 +
 +    private val systemTelecomManager: AndroidTelecomManager? by lazy {
 +        context.getSystemService(Context.TELECOM_SERVICE) as? AndroidTelecomManager
 +    }
 +
++    val edgeGestureOverlayManager = EdgeGestureOverlayManager(context, this)
++
 +    private val connections = ConcurrentHashMap<String, LinphoneTelecomConnection>()
 +    private val managedCallIds = CopyOnWriteArraySet<String>()
 +
 +    @Volatile
 +    private var pendingOutgoingConnection: LinphoneTelecomConnection? = null
++
++    private val armLock = Any()
++    private var armedUntilElapsedMs: Long = 0L
 +
 +    fun phoneAccountHandle(): PhoneAccountHandle {
 +        return PhoneAccountHandle(
@@ -551,14 +1132,24 @@ index 0000000..da31d00
 +        }
 +    }
 +
++    /**
++     * Queries whether our PhoneAccount is enabled.
++     * On Android 14+, TelecomManager.getPhoneAccount() may throw SecurityException
++     * without READ_PHONE_NUMBERS. Return null in that case so incoming calls can
++     * still attempt addNewIncomingCall(), which does not require READ_PHONE_NUMBERS
++     * and throws SecurityException if the account is actually disabled.
++     */
 +    @AnyThread
-+    fun isPhoneAccountEnabled(): Boolean {
++    fun queryPhoneAccountEnabledOrNull(): Boolean? {
 +        val manager = systemTelecomManager ?: return false
 +        return try {
-+            manager.getPhoneAccount(phoneAccountHandle())?.isEnabled == true
++            manager.getPhoneAccount(phoneAccountHandle())?.isEnabled
++        } catch (se: SecurityException) {
++            Log.w("$TAG getPhoneAccount() threw SecurityException (missing READ_PHONE_NUMBERS), proceeding to Telecom directly")
++            null
 +        } catch (e: Exception) {
 +            Log.w("$TAG Unable to query PhoneAccount enabled state: $e")
-+            false
++            null
 +        }
 +    }
 +
@@ -584,6 +1175,94 @@ index 0000000..da31d00
 +            Log.e("$TAG Failed to open calling account settings fallback: $e")
 +            false
 +        }
++    }
++
++    @AnyThread
++    fun isCallRedirectionRoleHeld(): Boolean {
++        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false
++        val roleManager = context.getSystemService(RoleManager::class.java) ?: return false
++        return try {
++            roleManager.isRoleAvailable(RoleManager.ROLE_CALL_REDIRECTION) &&
++                roleManager.isRoleHeld(RoleManager.ROLE_CALL_REDIRECTION)
++        } catch (e: Exception) {
++            Log.w("$TAG Unable to check ROLE_CALL_REDIRECTION: $e")
++            false
++        }
++    }
++
++    @AnyThread
++    fun createCallRedirectionRoleIntent(): Intent? {
++        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
++        val roleManager = context.getSystemService(RoleManager::class.java) ?: return null
++        return try {
++            if (!roleManager.isRoleAvailable(RoleManager.ROLE_CALL_REDIRECTION)) {
++                Log.w("$TAG ROLE_CALL_REDIRECTION is not available on this device")
++                null
++            } else {
++                roleManager.createRequestRoleIntent(RoleManager.ROLE_CALL_REDIRECTION)
++            }
++        } catch (e: Exception) {
++            Log.w("$TAG Failed to create ROLE_CALL_REDIRECTION intent: $e")
++            null
++        }
++    }
++
++    @AnyThread
++    fun armOutgoingRedirect(durationMs: Long = ARM_DURATION_MS): Long {
++        val now = SystemClock.elapsedRealtime()
++        val deadline = now + durationMs
++        synchronized(armLock) {
++            armedUntilElapsedMs = deadline
++        }
++        Log.i("$TAG Armed Linphone outgoing redirect for ${durationMs}ms")
++        return deadline
++    }
++
++    @AnyThread
++    fun disarmOutgoingRedirect() {
++        synchronized(armLock) {
++            armedUntilElapsedMs = 0L
++        }
++        Log.i("$TAG Disarmed Linphone outgoing redirect")
++    }
++
++    @AnyThread
++    fun isOutgoingRedirectArmed(): Boolean {
++        return remainingArmedMs() > 0L
++    }
++
++    @AnyThread
++    fun remainingArmedMs(): Long {
++        val now = SystemClock.elapsedRealtime()
++        synchronized(armLock) {
++            val remaining = armedUntilElapsedMs - now
++            if (remaining <= 0L) {
++                armedUntilElapsedMs = 0L
++                return 0L
++            }
++            return remaining
++        }
++    }
++
++    @AnyThread
++    fun consumeArmedOutgoingRedirect(): Boolean {
++        val now = SystemClock.elapsedRealtime()
++        val wasArmed = synchronized(armLock) {
++            if (armedUntilElapsedMs > now) {
++                armedUntilElapsedMs = 0L
++                true
++            } else {
++                armedUntilElapsedMs = 0L
++                false
++            }
++        }
++        if (wasArmed) {
++            Log.i("$TAG Consumed armed Linphone outgoing redirect")
++            coreContext.postOnMainThread {
++                edgeGestureOverlayManager.onRedirectConsumed()
++            }
++        }
++        return wasArmed
 +    }
 +
 +    fun registerPendingOutgoingConnection(connection: LinphoneTelecomConnection) {
@@ -631,11 +1310,18 @@ index 0000000..da31d00
 +    fun onCoreStarted(core: Core) {
 +        Log.i("$TAG Core started, registering native dialer PhoneAccount")
 +        registerPhoneAccount()
++        coreContext.postOnMainThread {
++            edgeGestureOverlayManager.syncWithPreference()
++        }
 +    }
 +
 +    @WorkerThread
 +    fun onCoreStopped(core: Core) {
 +        Log.i("$TAG Core stopped, clearing native Telecom connections")
++        disarmOutgoingRedirect()
++        coreContext.postOnMainThread {
++            edgeGestureOverlayManager.detachAll()
++        }
 +        val pending = pendingOutgoingConnection
 +        pendingOutgoingConnection = null
 +        val snapshot = ArrayList(connections.values)
@@ -665,8 +1351,9 @@ index 0000000..da31d00
 +        if (call.conference != null) {
 +            return false
 +        }
-+        if (!isPhoneAccountEnabled()) {
-+            Log.i("$TAG Native PhoneAccount is not enabled, falling back to existing flow")
++        val enabledState = queryPhoneAccountEnabledOrNull()
++        if (enabledState == false) {
++            Log.i("$TAG Native PhoneAccount is disabled, falling back to existing flow")
 +            return false
 +        }
 +        val manager = systemTelecomManager ?: return false
@@ -762,10 +1449,20 @@ index 0000000..da31d00
 +    }
 +}
 diff --git a/app/src/main/java/org/linphone/ui/main/settings/fragment/SettingsFragment.kt b/app/src/main/java/org/linphone/ui/main/settings/fragment/SettingsFragment.kt
-index 2bb045f..c7d6687 100644
+index 2bb045f..8a4e4e0 100644
 --- a/app/src/main/java/org/linphone/ui/main/settings/fragment/SettingsFragment.kt
 +++ b/app/src/main/java/org/linphone/ui/main/settings/fragment/SettingsFragment.kt
-@@ -32,6 +32,7 @@ import android.widget.ArrayAdapter
+@@ -24,14 +24,17 @@ import android.content.Intent
+ import android.media.RingtoneManager
+ import android.net.Uri
+ import android.os.Bundle
++import android.provider.Settings
+ import android.view.LayoutInflater
+ import android.view.View
+ import android.view.ViewGroup
+ import android.widget.AdapterView
+ import android.widget.ArrayAdapter
++import androidx.activity.result.contract.ActivityResultContracts
  import androidx.annotation.UiThread
  import androidx.navigation.fragment.findNavController
  import androidx.navigation.navGraphViewModels
@@ -773,7 +1470,20 @@ index 2bb045f..c7d6687 100644
  import org.linphone.R
  import org.linphone.compatibility.Compatibility
  import org.linphone.core.tools.Log
-@@ -149,6 +150,13 @@ class SettingsFragment : GenericMainFragment() {
+@@ -55,6 +58,12 @@ class SettingsFragment : GenericMainFragment() {
+ 
+     private lateinit var binding: SettingsFragmentBinding
+ 
++    private val callRedirectionRoleLauncher = registerForActivityResult(
++        ActivityResultContracts.StartActivityForResult()
++    ) { result ->
++        Log.i("$TAG Call redirection role request finished with resultCode=[${result.resultCode}]")
++    }
++
+     private val viewModel: SettingsViewModel by navGraphViewModels(
+         R.id.main_nav_graph
+     )
+@@ -149,6 +158,77 @@ class SettingsFragment : GenericMainFragment() {
              goBack()
          }
  
@@ -784,14 +1494,107 @@ index 2bb045f..c7d6687 100644
 +            }
 +        }
 +
++        binding.callsSettings.nativeDialerRedirectionRole.setOnClickListener {
++            val nativeManager = coreContext.nativeDialerTelecomManager
++            if (nativeManager.isCallRedirectionRoleHeld()) {
++                val toastMessage = getString(R.string.settings_calls_native_dialer_redirection_role_already_granted_toast)
++                (requireActivity() as GenericActivity).showGreenToast(toastMessage, R.drawable.check)
++            } else {
++                val roleIntent = nativeManager.createCallRedirectionRoleIntent()
++                if (roleIntent != null) {
++                    try {
++                        callRedirectionRoleLauncher.launch(roleIntent)
++                    } catch (e: Exception) {
++                        Log.e("$TAG Failed to launch call redirection role request: $e")
++                        val toastMessage = getString(R.string.settings_calls_native_dialer_redirection_role_unavailable_toast)
++                        (requireActivity() as GenericActivity).showRedToast(toastMessage, R.drawable.warning_circle)
++                    }
++                } else {
++                    try {
++                        startActivity(
++                            Intent(Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS).apply {
++                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
++                            }
++                        )
++                    } catch (e: Exception) {
++                        Log.e("$TAG Failed to open default apps settings: $e")
++                        val toastMessage = getString(R.string.settings_calls_native_dialer_redirection_role_unavailable_toast)
++                        (requireActivity() as GenericActivity).showRedToast(toastMessage, R.drawable.warning_circle)
++                    }
++                }
++            }
++        }
++
++        val edgeManager = coreContext.nativeDialerTelecomManager.edgeGestureOverlayManager
++        val edgeSwitch = binding.callsSettings.edgeLGestureSwitch
++        edgeSwitch.isChecked = edgeManager.isEnabled()
++        val toggleEdgeGesture = {
++            val wantEnable = !edgeManager.isEnabled()
++            if (wantEnable && !Settings.canDrawOverlays(requireContext())) {
++                edgeSwitch.isChecked = false
++                val toastMessage = getString(R.string.settings_calls_edge_l_gesture_need_overlay_toast)
++                (requireActivity() as GenericActivity).showRedToast(toastMessage, R.drawable.warning_circle)
++                try {
++                    startActivity(
++                        Intent(
++                            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
++                            Uri.parse("package:${requireContext().packageName}")
++                        ).apply {
++                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
++                        }
++                    )
++                } catch (e: Exception) {
++                    Log.e("$TAG Failed to open overlay permission settings: $e")
++                }
++            } else {
++                val applied = edgeManager.setEnabled(wantEnable, showPreview = true)
++                edgeSwitch.isChecked = edgeManager.isEnabled()
++                if (applied && wantEnable) {
++                    val toastMessage = getString(R.string.settings_calls_edge_l_gesture_enabled_toast)
++                    (requireActivity() as GenericActivity).showGreenToast(toastMessage, R.drawable.check)
++                }
++            }
++        }
++        edgeSwitch.setOnClickListener { toggleEdgeGesture() }
++        binding.callsSettings.edgeLGestureTitle.setOnClickListener { toggleEdgeGesture() }
++
          binding.setAdvancedCallSettingsClickListener {
              if (findNavController().currentDestination?.id == R.id.settingsFragment) {
                  val action = SettingsFragmentDirections.actionSettingsFragmentToSettingsAdvancedCallFragment()
+diff --git a/app/src/main/res/drawable/bg_edge_l_armed_pill.xml b/app/src/main/res/drawable/bg_edge_l_armed_pill.xml
+new file mode 100644
+index 0000000..0a09062
+--- /dev/null
++++ b/app/src/main/res/drawable/bg_edge_l_armed_pill.xml
+@@ -0,0 +1,9 @@
++<?xml version="1.0" encoding="utf-8"?>
++<shape xmlns:android="http://schemas.android.com/apk/res/android"
++    android:shape="rectangle">
++    <solid android:color="#E61B8A5A" />
++    <corners android:radius="20dp" />
++    <stroke
++        android:width="1dp"
++        android:color="#66FFFFFF" />
++</shape>
+diff --git a/app/src/main/res/drawable/bg_edge_l_zone_preview.xml b/app/src/main/res/drawable/bg_edge_l_zone_preview.xml
+new file mode 100644
+index 0000000..8e7b560
+--- /dev/null
++++ b/app/src/main/res/drawable/bg_edge_l_zone_preview.xml
+@@ -0,0 +1,8 @@
++<?xml version="1.0" encoding="utf-8"?>
++<shape xmlns:android="http://schemas.android.com/apk/res/android"
++    android:shape="rectangle">
++    <solid android:color="#662196F3" />
++    <corners
++        android:bottomLeftRadius="8dp"
++        android:topLeftRadius="8dp" />
++</shape>
 diff --git a/app/src/main/res/layout/settings_calls.xml b/app/src/main/res/layout/settings_calls.xml
-index b2cf416..373a924 100644
+index b2cf416..2cdd14d 100644
 --- a/app/src/main/res/layout/settings_calls.xml
 +++ b/app/src/main/res/layout/settings_calls.xml
-@@ -233,6 +233,25 @@
+@@ -233,6 +233,70 @@
              app:layout_constraintStart_toStartOf="parent"
              app:layout_constraintTop_toBottomOf="@id/enable_vu_meters_switch" />
  
@@ -814,26 +1617,107 @@ index b2cf416..373a924 100644
 +            app:layout_constraintStart_toStartOf="parent"
 +            app:layout_constraintTop_toBottomOf="@id/change_ringtone" />
 +
++        <androidx.appcompat.widget.AppCompatTextView
++            android:id="@+id/native_dialer_redirection_role"
++            style="@style/settings_title_style"
++            android:layout_width="0dp"
++            android:layout_height="wrap_content"
++            android:layout_marginStart="16dp"
++            android:layout_marginTop="20dp"
++            android:layout_marginEnd="16dp"
++            android:background="@drawable/squircle_transparent_button_background"
++            android:drawableEnd="@drawable/arrow_square_out"
++            android:drawableTint="?attr/color_main2_600"
++            android:paddingTop="5dp"
++            android:paddingBottom="5dp"
++            android:text="@string/settings_calls_native_dialer_redirection_role_title"
++            app:layout_constraintEnd_toEndOf="parent"
++            app:layout_constraintHorizontal_bias="0.0"
++            app:layout_constraintStart_toStartOf="parent"
++            app:layout_constraintTop_toBottomOf="@id/native_dialer_accounts" />
++
++        <androidx.appcompat.widget.AppCompatTextView
++            android:id="@+id/edge_l_gesture_title"
++            style="@style/settings_title_style"
++            android:layout_width="0dp"
++            android:layout_height="wrap_content"
++            android:layout_marginStart="16dp"
++            android:layout_marginEnd="10dp"
++            android:ellipsize="end"
++            android:labelFor="@id/edge_l_gesture_switch"
++            android:maxLines="2"
++            android:text="@string/settings_calls_edge_l_gesture_title"
++            app:layout_constraintBottom_toBottomOf="@id/edge_l_gesture_switch"
++            app:layout_constraintEnd_toStartOf="@id/edge_l_gesture_switch"
++            app:layout_constraintStart_toStartOf="parent"
++            app:layout_constraintTop_toTopOf="@id/edge_l_gesture_switch" />
++
++        <com.google.android.material.materialswitch.MaterialSwitch
++            android:id="@+id/edge_l_gesture_switch"
++            style="@style/material_switch_style"
++            android:layout_width="wrap_content"
++            android:layout_height="wrap_content"
++            android:layout_marginTop="20dp"
++            android:layout_marginEnd="16dp"
++            app:layout_constraintEnd_toEndOf="parent"
++            app:layout_constraintTop_toBottomOf="@id/native_dialer_redirection_role" />
++
          <androidx.appcompat.widget.AppCompatTextView
              style="@style/settings_title_style"
              android:id="@+id/advanced_call_settings"
-@@ -252,7 +271,7 @@
+@@ -252,7 +316,7 @@
              app:layout_constraintHorizontal_bias="1"
              app:layout_constraintStart_toStartOf="parent"
              app:layout_constraintEnd_toEndOf="parent"
 -            app:layout_constraintTop_toBottomOf="@id/change_ringtone"/>
-+            app:layout_constraintTop_toBottomOf="@id/native_dialer_accounts"/>
++            app:layout_constraintTop_toBottomOf="@id/edge_l_gesture_switch"/>
  
      </androidx.constraintlayout.widget.ConstraintLayout>
  
+diff --git a/app/src/main/res/layout/view_edge_l_armed_pill.xml b/app/src/main/res/layout/view_edge_l_armed_pill.xml
+new file mode 100644
+index 0000000..9531dc5
+--- /dev/null
++++ b/app/src/main/res/layout/view_edge_l_armed_pill.xml
+@@ -0,0 +1,23 @@
++<?xml version="1.0" encoding="utf-8"?>
++<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
++    android:id="@+id/edge_l_armed_root"
++    android:layout_width="wrap_content"
++    android:layout_height="wrap_content"
++    android:background="@drawable/bg_edge_l_armed_pill"
++    android:elevation="6dp"
++    android:gravity="center_vertical"
++    android:paddingStart="12dp"
++    android:paddingTop="7dp"
++    android:paddingEnd="12dp"
++    android:paddingBottom="7dp">
++
++    <TextView
++        android:id="@+id/edge_l_armed_label"
++        android:layout_width="wrap_content"
++        android:layout_height="wrap_content"
++        android:includeFontPadding="false"
++        android:textColor="#FFFFFFFF"
++        android:textSize="12sp"
++        android:textStyle="bold" />
++
++</LinearLayout>
 diff --git a/app/src/main/res/values/strings_native_dialer.xml b/app/src/main/res/values/strings_native_dialer.xml
 new file mode 100644
-index 0000000..166711f
+index 0000000..1a6e6c4
 --- /dev/null
 +++ b/app/src/main/res/values/strings_native_dialer.xml
-@@ -0,0 +1,5 @@
+@@ -0,0 +1,12 @@
 +<?xml version="1.0" encoding="utf-8"?>
 +<resources>
 +    <string name="settings_calls_native_dialer_accounts_title">System dialer calling accounts</string>
 +    <string name="settings_calls_native_dialer_accounts_unavailable_toast">Unable to open system calling account settings</string>
++    <string name="settings_calls_native_dialer_redirection_role_title">System dialer call redirection role</string>
++    <string name="settings_calls_native_dialer_redirection_role_already_granted_toast">Linphone is already set as the call redirection app</string>
++    <string name="settings_calls_native_dialer_redirection_role_unavailable_toast">Unable to open call redirection role settings</string>
++    <string name="settings_calls_edge_l_gesture_title">Right-edge L-gesture to dial via Linphone</string>
++    <string name="settings_calls_edge_l_gesture_need_overlay_toast">Please grant overlay permission first</string>
++    <string name="settings_calls_edge_l_gesture_enabled_toast">Right-edge L-gesture enabled (draw L on right edge before dialing)</string>
++    <string name="edge_l_armed_label_format">Linphone %ds</string>
 +</resources>

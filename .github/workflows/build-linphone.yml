@@ -95,6 +95,8 @@ jobs:
           # Manifest declarations
           check_grep "app/src/main/AndroidManifest.xml" "LinphoneConnectionService"
           check_grep "app/src/main/AndroidManifest.xml" "BIND_TELECOM_CONNECTION_SERVICE"
+          check_grep "app/src/main/AndroidManifest.xml" "LinphoneCallRedirectionService"
+          check_grep "app/src/main/AndroidManifest.xml" "BIND_CALL_REDIRECTION_SERVICE"
           check_grep "app/src/main/AndroidManifest.xml" "SYSTEM_ALERT_WINDOW"
           check_grep "app/src/main/AndroidManifest.xml" "OverlayRecordService"
           check_grep "app/src/main/AndroidManifest.xml" "PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
@@ -103,8 +105,11 @@ jobs:
           check_file "app/src/main/java/org/linphone/telecom/nativecall/NativeDialerTelecomManager.kt"
           check_file "app/src/main/java/org/linphone/telecom/nativecall/LinphoneConnectionService.kt"
           check_file "app/src/main/java/org/linphone/telecom/nativecall/LinphoneTelecomConnection.kt"
+          check_file "app/src/main/java/org/linphone/telecom/nativecall/LinphoneCallRedirectionService.kt"
+          check_file "app/src/main/java/org/linphone/telecom/nativecall/EdgeGestureOverlayManager.kt"
           check_grep "app/src/main/java/org/linphone/core/CoreContext.kt" "nativeDialerTelecomManager"
           check_grep "app/src/main/java/org/linphone/telecom/TelecomManager.kt" "isCallManagedByNativeTelecom"
+          check_grep "app/src/main/java/org/linphone/notifications/NotificationsManager.kt" "isCallManagedByNativeTelecom"
 
           # Floating recording overlay Kotlin files & hooks
           check_file "app/src/main/java/org/linphone/overlay/record/OverlayRecordController.kt"
@@ -112,6 +117,9 @@ jobs:
           check_grep "app/src/main/java/org/linphone/core/CoreContext.kt" "overlayRecordController"
 
           # Resources & settings UI entries
+          check_file "app/src/main/res/layout/view_edge_l_armed_pill.xml"
+          check_file "app/src/main/res/drawable/bg_edge_l_zone_preview.xml"
+          check_file "app/src/main/res/drawable/bg_edge_l_armed_pill.xml"
           check_file "app/src/main/res/layout/view_overlay_record_pill.xml"
           check_file "app/src/main/res/drawable/bg_overlay_record_pill.xml"
           check_file "app/src/main/res/drawable/bg_overlay_record_pill_active.xml"
@@ -120,6 +128,8 @@ jobs:
           check_file "app/src/main/res/values/strings_native_dialer.xml"
           check_file "app/src/main/res/values/strings_overlay_record.xml"
           check_grep "app/src/main/res/layout/settings_calls.xml" "native_dialer_accounts"
+          check_grep "app/src/main/res/layout/settings_calls.xml" "native_dialer_redirection_role"
+          check_grep "app/src/main/res/layout/settings_calls.xml" "edge_l_gesture_switch"
           check_grep "app/src/main/res/layout/settings_calls.xml" "overlay_record_permission"
 
           echo "All symbol & resource checks passed."
