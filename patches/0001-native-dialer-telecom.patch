@@ -219,7 +219,7 @@ index 0000000..915072a
 +                Log.e("$TAG Failed to interpret outgoing target [$target]")
 +                coreContext.postOnMainThread {
 +                    connection.failAndDestroy(
-+                        DisconnectCause.INVALID_NUMBER,
++                        DisconnectCause.ERROR,
 +                        "Invalid SIP/phone address"
 +                    )
 +                }
