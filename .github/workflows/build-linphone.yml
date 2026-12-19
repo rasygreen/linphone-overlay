@@ -1,0 +1,70 @@
+name: Build Linphone Android Overlay
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "linphone-android tag"
+        default: "6.2.12"
+        required: true
+      patch_file:
+        description: "Patch path inside this repo"
+        default: "patches/6.2.12-overlay.patch"
+        required: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout overlay repo
+        uses: actions/checkout@v4
+        with:
+          path: overlay
+
+      - name: Checkout official linphone-android tag
+        uses: actions/checkout@v4
+        with:
+          repository: BelledonneCommunications/linphone-android
+          ref: ${{ inputs.tag }}
+          fetch-depth: 1
+          path: linphone-android
+
+      - name: Apply overlay patch if non-empty
+        run: |
+          PATCH="overlay/${{ inputs.patch_file }}"
+          if [ -f "$PATCH" ] && [ -s "$PATCH" ]; then
+            git -C linphone-android apply --3way "../$PATCH"
+          else
+            echo "No non-empty patch found at $PATCH, building baseline."
+          fi
+
+      - name: Setup JDK
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Cache Gradle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ inputs.tag }}-${{ hashFiles('linphone-android/**/*.gradle*', 'linphone-android/gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-${{ inputs.tag }}-
+
+      - name: Build Debug APK
+        working-directory: linphone-android
+        run: |
+          chmod +x ./gradlew
+          ./gradlew --no-daemon assembleDebug
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: linphone-android-${{ inputs.tag }}-overlay-debug
+          path: linphone-android/app/build/outputs/apk/debug/*.apk
