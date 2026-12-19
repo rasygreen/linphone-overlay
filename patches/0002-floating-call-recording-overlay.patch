@@ -1,0 +1,1085 @@
+diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
+index 71c2a4b..56ddf96 100644
+--- a/app/src/main/AndroidManifest.xml
++++ b/app/src/main/AndroidManifest.xml
+@@ -9,6 +9,7 @@
+     <uses-permission android:name="android.permission.INTERNET" />
+     <uses-permission android:name="android.permission.CAMERA" />
+     <uses-permission android:name="android.permission.RECORD_AUDIO" />
++    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+ 
+     <!-- To be able to display contacts list & match calling/called numbers -->
+     <uses-permission android:name="android.permission.READ_CONTACTS" />
+@@ -175,6 +176,17 @@
+ 
+         <!-- Services -->
+ 
++        <service
++            android:name=".overlay.record.OverlayRecordService"
++            android:enabled="true"
++            android:exported="false"
++            android:foregroundServiceType="specialUse"
++            android:stopWithTask="false">
++            <property
++                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
++                android:value="Displays floating call recording control overlay during active Linphone VoIP calls." />
++        </service>
++
+         <service
+             android:name=".telecom.nativecall.LinphoneConnectionService"
+             android:label="@string/app_name"
+diff --git a/app/src/main/java/org/linphone/core/CoreContext.kt b/app/src/main/java/org/linphone/core/CoreContext.kt
+index 7e19d2c..c843edc 100644
+--- a/app/src/main/java/org/linphone/core/CoreContext.kt
++++ b/app/src/main/java/org/linphone/core/CoreContext.kt
+@@ -52,6 +52,7 @@ import org.linphone.compatibility.Compatibility
+ import org.linphone.contacts.ContactsManager
+ import org.linphone.core.tools.Log
+ import org.linphone.notifications.NotificationsManager
++import org.linphone.overlay.record.OverlayRecordController
+ import org.linphone.telecom.TelecomManager
+ import org.linphone.telecom.nativecall.NativeDialerTelecomManager
+ import org.linphone.utils.ActivityMonitor
+@@ -82,6 +83,8 @@ class CoreContext
+ 
+     val nativeDialerTelecomManager = NativeDialerTelecomManager(context)
+ 
++    val overlayRecordController = OverlayRecordController(context)
++
+     @get:AnyThread
+     val sdkVersion: String by lazy {
+         val sdkVersion = context.getString(R.string.linphone_sdk_version)
+@@ -444,6 +447,7 @@ class CoreContext
+             }
+ 
+             nativeDialerTelecomManager.onCallStateChanged(core, call, currentState)
++            overlayRecordController.onCallStateChanged(core, call, currentState)
+             previousCallState = currentState
+         }
+ 
+@@ -474,6 +478,7 @@ class CoreContext
+         override fun onLastCallEnded(core: Core) {
+             Log.i("$TAG Last call ended")
+             nativeDialerTelecomManager.onLastCallEnded()
++            overlayRecordController.onLastCallEnded(core)
+             val currentCamera = core.videoDevice
+             if (currentCamera != "FrontFacingCamera") {
+                 val frontFacing = core.videoDevicesList.find { it == "FrontFacingCamera" }
+@@ -848,6 +853,7 @@ class CoreContext
+         Log.w("$TAG Core is being shut down, notifying managers so they can remove their listeners and do some cleanup if needed")
+         contactsManager.onCoreStopped(core)
+         nativeDialerTelecomManager.onCoreStopped(core)
++        overlayRecordController.onCoreStopped()
+         telecomManager.onCoreStopped(core)
+         notificationsManager.onCoreStopped(core)
+     }
+diff --git a/app/src/main/java/org/linphone/overlay/record/OverlayRecordController.kt b/app/src/main/java/org/linphone/overlay/record/OverlayRecordController.kt
+new file mode 100644
+index 0000000..cfe478a
+--- /dev/null
++++ b/app/src/main/java/org/linphone/overlay/record/OverlayRecordController.kt
+@@ -0,0 +1,353 @@
++/*
++ * Copyright (c) 2010-2026 Belledonne Communications SARL.
++ *
++ * This file is part of linphone-android
++ * (see https://www.linphone.org).
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program. If not, see <http://www.gnu.org/licenses/>.
++ */
++package org.linphone.overlay.record
++
++import android.app.NotificationChannel
++import android.app.NotificationManager
++import android.app.PendingIntent
++import android.content.Context
++import android.content.Intent
++import android.net.Uri
++import android.os.SystemClock
++import android.provider.Settings
++import androidx.annotation.AnyThread
++import androidx.annotation.WorkerThread
++import androidx.core.app.NotificationCompat
++import androidx.core.content.ContextCompat
++import androidx.core.net.toUri
++import org.linphone.LinphoneApplication.Companion.coreContext
++import org.linphone.R
++import org.linphone.core.Call
++import org.linphone.core.Core
++import org.linphone.core.tools.Log
++import org.linphone.utils.LinphoneUtils
++
++class OverlayRecordController(private val context: Context) {
++    companion object {
++        private const val TAG = "[Overlay Record Controller]"
++        private const val PERMISSION_PROMPT_NOTIFICATION_ID = 42020
++    }
++
++    @Volatile
++    var isRecording: Boolean = false
++        private set
++
++    @Volatile
++    var recordingStartElapsedMs: Long = 0L
++        private set
++
++    @Volatile
++    var isOverlayServiceRunning: Boolean = false
++        private set
++
++    @Volatile
++    private var permissionPromptedForCurrentSession: Boolean = false
++
++    @WorkerThread
++    fun onCallStateChanged(core: Core, call: Call, state: Call.State) {
++        val activeCall = findActiveCall(core)
++        if (core.callsNb == 0 || activeCall == null) {
++            if (call.params.isRecording) {
++                try {
++                    call.stopRecording()
++                    Log.i("$TAG Stopped recording on ending call")
++                } catch (e: Exception) {
++                    Log.w("$TAG Error stopping recording on ending call: $e")
++                }
++            }
++            permissionPromptedForCurrentSession = false
++            cancelPermissionPromptNotification()
++            stopOverlay()
++            return
++        }
++
++        val recordingNow = activeCall.params.isRecording
++        if (recordingNow && recordingStartElapsedMs == 0L) {
++            recordingStartElapsedMs = SystemClock.elapsedRealtime()
++        } else if (!recordingNow) {
++            recordingStartElapsedMs = 0L
++        }
++        isRecording = recordingNow
++
++        val canRecord = activeCall.conference == null && isRecordableState(activeCall.state)
++
++        if (Settings.canDrawOverlays(context)) {
++            cancelPermissionPromptNotification()
++            sendUpdateToService(
++                isRecording = recordingNow,
++                canRecord = canRecord,
++                recordingStartMs = recordingStartElapsedMs
++            )
++        } else if (!permissionPromptedForCurrentSession) {
++            permissionPromptedForCurrentSession = true
++            postPermissionPromptNotification()
++        }
++    }
++
++    @WorkerThread
++    fun onLastCallEnded(core: Core) {
++        Log.i("$TAG Last Linphone call ended, stopping recording and removing overlay")
++        core.calls.forEach { c ->
++            if (c.params.isRecording) {
++                try {
++                    c.stopRecording()
++                } catch (e: Exception) {
++                    Log.w("$TAG Failed to stop lingering call recording: $e")
++                }
++            }
++        }
++        permissionPromptedForCurrentSession = false
++        cancelPermissionPromptNotification()
++        stopOverlay()
++    }
++
++    @WorkerThread
++    fun onCoreStopped() {
++        Log.i("$TAG Core stopped, cleaning up overlay record service")
++        permissionPromptedForCurrentSession = false
++        cancelPermissionPromptNotification()
++        stopOverlay()
++    }
++
++    @AnyThread
++    fun toggleRecording() {
++        coreContext.postOnCoreThread { core ->
++            val call = findActiveCall(core)
++            if (call == null) {
++                Log.w("$TAG No active Linphone call found for toggleRecording, stopping overlay")
++                stopOverlay()
++                return@postOnCoreThread
++            }
++
++            if (call.conference != null) {
++                Log.w("$TAG Conference recording is not supported, ignoring toggle")
++                return@postOnCoreThread
++            }
++
++            if (call.params.isRecording) {
++                try {
++                    call.stopRecording()
++                    Log.i("$TAG Call recording stopped via floating overlay")
++                } catch (e: Exception) {
++                    Log.e("$TAG Failed to stop call recording: $e")
++                }
++                isRecording = false
++                recordingStartElapsedMs = 0L
++            } else {
++                if (!isRecordableState(call.state)) {
++                    Log.w("$TAG Call state [${call.state}] is not ready for recording")
++                    return@postOnCoreThread
++                }
++                try {
++                    val existingPath = call.params.recordFile
++                    if (existingPath.isNullOrEmpty()) {
++                        val defaultPath = LinphoneUtils.getRecordingFilePathForAddress(call.remoteAddress)
++                        val updatedParams = core.createCallParams(call)
++                        if (updatedParams != null) {
++                            updatedParams.recordFile = defaultPath
++                            call.update(updatedParams)
++                        }
++                        Log.i("$TAG Assigned default recording path [$defaultPath]")
++                    }
++                    call.startRecording()
++                    isRecording = call.params.isRecording
++                    if (isRecording) {
++                        recordingStartElapsedMs = SystemClock.elapsedRealtime()
++                    } else {
++                        // Some SDK states flip asynchronously; still reflect requested start time
++                        isRecording = true
++                        recordingStartElapsedMs = SystemClock.elapsedRealtime()
++                    }
++                    Log.i("$TAG Call recording started via floating overlay")
++                } catch (e: Exception) {
++                    Log.e("$TAG Failed to start call recording: $e")
++                    isRecording = false
++                    recordingStartElapsedMs = 0L
++                }
++            }
++
++            val canRecord = call.conference == null && isRecordableState(call.state)
++            if (Settings.canDrawOverlays(context)) {
++                sendUpdateToService(
++                    isRecording = isRecording,
++                    canRecord = canRecord,
++                    recordingStartMs = recordingStartElapsedMs
++                )
++            }
++        }
++    }
++
++    @AnyThread
++    fun onServiceDestroyed() {
++        isOverlayServiceRunning = false
++    }
++
++    @AnyThread
++    fun stopOverlay() {
++        isRecording = false
++        recordingStartElapsedMs = 0L
++        if (!isOverlayServiceRunning) {
++            return
++        }
++        isOverlayServiceRunning = false
++        val stopIntent = Intent(context, OverlayRecordService::class.java).apply {
++            action = OverlayRecordService.ACTION_STOP
++        }
++        try {
++            context.stopService(stopIntent)
++        } catch (e: Exception) {
++            Log.w("$TAG Error stopping OverlayRecordService: $e")
++        }
++    }
++
++    @AnyThread
++    fun openOverlayPermissionSettings(launchContext: Context = context): Boolean {
++        val intent = Intent(
++            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
++            Uri.parse("package:${context.packageName}")
++        ).apply {
++            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
++        }
++        return try {
++            launchContext.startActivity(intent)
++            true
++        } catch (e: Exception) {
++            Log.w("$TAG Unable to open overlay permission settings for package, trying general: $e")
++            try {
++                val fallback = Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION).apply {
++                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
++                }
++                launchContext.startActivity(fallback)
++                true
++            } catch (e2: Exception) {
++                Log.e("$TAG Failed to open overlay permission settings: $e2")
++                false
++            }
++        }
++    }
++
++    private fun findActiveCall(core: Core): Call? {
++        val current = core.currentCall
++        if (current != null && !LinphoneUtils.isCallEnding(current.state, true)) {
++            return current
++        }
++        return core.calls.firstOrNull { !LinphoneUtils.isCallEnding(it.state, true) }
++    }
++
++    private fun isRecordableState(state: Call.State): Boolean {
++        return state == Call.State.Connected ||
++            state == Call.State.StreamsRunning ||
++            state == Call.State.Paused ||
++            state == Call.State.PausedByRemote
++    }
++
++    private fun sendUpdateToService(
++        isRecording: Boolean,
++        canRecord: Boolean,
++        recordingStartMs: Long
++    ) {
++        val intent = Intent(context, OverlayRecordService::class.java).apply {
++            action = OverlayRecordService.ACTION_UPDATE
++            putExtra(OverlayRecordService.EXTRA_IS_RECORDING, isRecording)
++            putExtra(OverlayRecordService.EXTRA_CAN_RECORD, canRecord)
++            putExtra(OverlayRecordService.EXTRA_RECORDING_START_MS, recordingStartMs)
++        }
++        try {
++            if (isOverlayServiceRunning) {
++                context.startService(intent)
++            } else {
++                ContextCompat.startForegroundService(context, intent)
++                isOverlayServiceRunning = true
++            }
++        } catch (e: Exception) {
++            Log.w("$TAG startForegroundService failed, attempting startService fallback: $e")
++            try {
++                context.startService(intent)
++                isOverlayServiceRunning = true
++            } catch (e2: Exception) {
++                Log.e("$TAG Unable to start OverlayRecordService: $e2")
++                isOverlayServiceRunning = false
++            }
++        }
++    }
++
++    private fun postPermissionPromptNotification() {
++        val notificationManager =
++            context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
++        ensureNotificationChannel(notificationManager)
++
++        val settingsIntent = Intent(
++            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
++            "package:${context.packageName}".toUri()
++        ).apply {
++            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
++        }
++        val pendingIntent = PendingIntent.getActivity(
++            context,
++            PERMISSION_PROMPT_NOTIFICATION_ID,
++            settingsIntent,
++            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
++        )
++
++        val notification = NotificationCompat.Builder(
++            context,
++            OverlayRecordService.NOTIFICATION_CHANNEL_ID
++        )
++            .setSmallIcon(R.drawable.record_fill)
++            .setContentTitle(context.getString(R.string.overlay_record_permission_notif_title))
++            .setContentText(context.getString(R.string.overlay_record_permission_notif_text))
++            .setContentIntent(pendingIntent)
++            .setAutoCancel(true)
++            .setPriority(NotificationCompat.PRIORITY_LOW)
++            .build()
++
++        try {
++            notificationManager.notify(PERMISSION_PROMPT_NOTIFICATION_ID, notification)
++        } catch (e: Exception) {
++            Log.w("$TAG Unable to post overlay permission notification: $e")
++        }
++    }
++
++    private fun cancelPermissionPromptNotification() {
++        val notificationManager =
++            context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
++        try {
++            notificationManager.cancel(PERMISSION_PROMPT_NOTIFICATION_ID)
++        } catch (e: Exception) {
++            Log.w("$TAG Unable to cancel overlay permission notification: $e")
++        }
++    }
++
++    private fun ensureNotificationChannel(notificationManager: NotificationManager) {
++        if (notificationManager.getNotificationChannel(OverlayRecordService.NOTIFICATION_CHANNEL_ID) != null) {
++            return
++        }
++        val channel = NotificationChannel(
++            OverlayRecordService.NOTIFICATION_CHANNEL_ID,
++            context.getString(R.string.overlay_record_channel_name),
++            NotificationManager.IMPORTANCE_LOW
++        ).apply {
++            setSound(null, null)
++            enableVibration(false)
++            setShowBadge(false)
++        }
++        notificationManager.createNotificationChannel(channel)
++    }
++}
+diff --git a/app/src/main/java/org/linphone/overlay/record/OverlayRecordService.kt b/app/src/main/java/org/linphone/overlay/record/OverlayRecordService.kt
+new file mode 100644
+index 0000000..e0aca8e
+--- /dev/null
++++ b/app/src/main/java/org/linphone/overlay/record/OverlayRecordService.kt
+@@ -0,0 +1,473 @@
++/*
++ * Copyright (c) 2010-2026 Belledonne Communications SARL.
++ *
++ * This file is part of linphone-android
++ * (see https://www.linphone.org).
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program. If not, see <http://www.gnu.org/licenses/>.
++ */
++package org.linphone.overlay.record
++
++import android.animation.ValueAnimator
++import android.annotation.SuppressLint
++import android.app.Notification
++import android.app.NotificationChannel
++import android.app.NotificationManager
++import android.app.PendingIntent
++import android.app.Service
++import android.content.Context
++import android.content.Intent
++import android.content.pm.ServiceInfo
++import android.graphics.PixelFormat
++import android.os.Build
++import android.os.Handler
++import android.os.IBinder
++import android.os.Looper
++import android.os.SystemClock
++import android.provider.Settings
++import android.util.DisplayMetrics
++import android.view.ContextThemeWrapper
++import android.view.Gravity
++import android.view.LayoutInflater
++import android.view.MotionEvent
++import android.view.View
++import android.view.ViewConfiguration
++import android.view.WindowManager
++import android.view.animation.DecelerateInterpolator
++import android.widget.ImageView
++import android.widget.TextView
++import androidx.core.app.NotificationCompat
++import androidx.core.app.ServiceCompat
++import java.util.Locale
++import kotlin.math.abs
++import org.linphone.LinphoneApplication.Companion.coreContext
++import org.linphone.R
++import org.linphone.core.tools.Log
++
++class OverlayRecordService : Service() {
++    companion object {
++        private const val TAG = "[Overlay Record Service]"
++        const val NOTIFICATION_CHANNEL_ID = "linphone_overlay_record_channel"
++        const val NOTIFICATION_ID = 42019
++
++        const val ACTION_UPDATE = "org.linphone.overlay.record.ACTION_UPDATE"
++        const val ACTION_TOGGLE = "org.linphone.overlay.record.ACTION_TOGGLE"
++        const val ACTION_STOP = "org.linphone.overlay.record.ACTION_STOP"
++
++        const val EXTRA_IS_RECORDING = "extra_is_recording"
++        const val EXTRA_CAN_RECORD = "extra_can_record"
++        const val EXTRA_RECORDING_START_MS = "extra_recording_start_ms"
++
++        private const val PREFS_NAME = "linphone_overlay_record_prefs"
++        private const val PREF_SNAP_RIGHT = "snap_right"
++        private const val PREF_POS_Y_PX = "pos_y_px"
++        private const val EDGE_MARGIN_DP = 10
++        private const val TOP_MARGIN_DP = 32
++        private const val BOTTOM_MARGIN_DP = 64
++        private const val SNAP_ANIMATION_MS = 180L
++        private const val TIMER_INTERVAL_MS = 1000L
++    }
++
++    private var windowManager: WindowManager? = null
++    private var overlayView: View? = null
++    private var iconView: ImageView? = null
++    private var labelView: TextView? = null
++    private var layoutParams: WindowManager.LayoutParams? = null
++    private var snapAnimator: ValueAnimator? = null
++
++    private var isRecording: Boolean = false
++    private var canRecord: Boolean = false
++    private var recordingStartElapsedMs: Long = 0L
++
++    private val mainHandler = Handler(Looper.getMainLooper())
++    private val timerRunnable = object : Runnable {
++        override fun run() {
++            if (!isRecording) return
++            updateLabelText()
++            mainHandler.postDelayed(this, TIMER_INTERVAL_MS)
++        }
++    }
++
++    private val prefs by lazy {
++        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
++    }
++
++    override fun onCreate() {
++        super.onCreate()
++        windowManager = getSystemService(Context.WINDOW_SERVICE) as? WindowManager
++        Log.i("$TAG Created")
++    }
++
++    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
++        when (intent?.action) {
++            ACTION_STOP -> {
++                Log.i("$TAG Received ACTION_STOP")
++                cleanupOverlayAndStop()
++                return START_NOT_STICKY
++            }
++            ACTION_TOGGLE -> {
++                ensureForeground()
++                coreContext.overlayRecordController.toggleRecording()
++                return START_NOT_STICKY
++            }
++            else -> {
++                ensureForeground()
++                if (!Settings.canDrawOverlays(this)) {
++                    Log.w("$TAG Overlay permission missing, stopping OverlayRecordService")
++                    cleanupOverlayAndStop()
++                    return START_NOT_STICKY
++                }
++                isRecording = intent?.getBooleanExtra(EXTRA_IS_RECORDING, isRecording) ?: isRecording
++                canRecord = intent?.getBooleanExtra(EXTRA_CAN_RECORD, canRecord) ?: canRecord
++                recordingStartElapsedMs = intent?.getLongExtra(
++                    EXTRA_RECORDING_START_MS,
++                    recordingStartElapsedMs
++                ) ?: recordingStartElapsedMs
++
++                attachOverlayIfNeeded()
++                updateOverlayUi()
++                updateForegroundNotification()
++                return START_NOT_STICKY
++            }
++        }
++    }
++
++    override fun onDestroy() {
++        Log.i("$TAG Destroyed")
++        stopTimer()
++        snapAnimator?.cancel()
++        snapAnimator = null
++        removeOverlayView()
++        try {
++            coreContext.overlayRecordController.onServiceDestroyed()
++        } catch (_: Exception) {
++        }
++        super.onDestroy()
++    }
++
++    override fun onBind(intent: Intent?): IBinder? {
++        return null
++    }
++
++    private fun ensureForeground() {
++        ensureNotificationChannel()
++        val notification = buildNotification()
++        val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
++            ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
++        } else {
++            0
++        }
++        try {
++            ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, fgsType)
++        } catch (e: Exception) {
++            Log.e("$TAG Failed to promote service to foreground: $e")
++        }
++    }
++
++    private fun ensureNotificationChannel() {
++        val manager = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
++        if (manager.getNotificationChannel(NOTIFICATION_CHANNEL_ID) != null) return
++        val channel = NotificationChannel(
++            NOTIFICATION_CHANNEL_ID,
++            getString(R.string.overlay_record_channel_name),
++            NotificationManager.IMPORTANCE_LOW
++        ).apply {
++            setSound(null, null)
++            enableVibration(false)
++            setShowBadge(false)
++        }
++        manager.createNotificationChannel(channel)
++    }
++
++    private fun buildNotification(): Notification {
++        val toggleIntent = Intent(this, OverlayRecordService::class.java).apply {
++            action = ACTION_TOGGLE
++        }
++        val togglePendingIntent = PendingIntent.getService(
++            this,
++            NOTIFICATION_ID,
++            toggleIntent,
++            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
++        )
++
++        val textRes = if (isRecording) {
++            R.string.overlay_record_notif_recording
++        } else {
++            R.string.overlay_record_notif_ready
++        }
++        val actionTextRes = if (isRecording) {
++            R.string.overlay_record_action_stop
++        } else {
++            R.string.overlay_record_action_start
++        }
++
++        return NotificationCompat.Builder(this, NOTIFICATION_CHANNEL_ID)
++            .setSmallIcon(R.drawable.record_fill)
++            .setContentTitle(getString(R.string.overlay_record_notif_title))
++            .setContentText(getString(textRes))
++            .setOngoing(true)
++            .setOnlyAlertOnce(true)
++            .setPriority(NotificationCompat.PRIORITY_LOW)
++            .addAction(
++                R.drawable.record_fill,
++                getString(actionTextRes),
++                togglePendingIntent
++            )
++            .build()
++    }
++
++    private fun updateForegroundNotification() {
++        val manager = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
++        try {
++            manager.notify(NOTIFICATION_ID, buildNotification())
++        } catch (e: Exception) {
++            Log.w("$TAG Failed to update foreground notification: $e")
++        }
++    }
++
++    @SuppressLint("ClickableViewAccessibility")
++    private fun attachOverlayIfNeeded() {
++        if (overlayView != null) return
++        val wm = windowManager ?: return
++
++        val themedContext = ContextThemeWrapper(this, R.style.Theme_Linphone)
++        val view = LayoutInflater.from(themedContext).inflate(
++            R.layout.view_overlay_record_pill,
++            null
++        )
++        iconView = view.findViewById(R.id.overlay_record_icon)
++        labelView = view.findViewById(R.id.overlay_record_label)
++
++        val (screenWidth, screenHeight) = getScreenBounds()
++        val edgeMarginPx = dpToPx(EDGE_MARGIN_DP)
++        val snapRight = prefs.getBoolean(PREF_SNAP_RIGHT, true)
++        val savedY = prefs.getInt(PREF_POS_Y_PX, (screenHeight * 0.35f).toInt())
++        val clampedY = clampY(savedY, screenHeight, dpToPx(44))
++
++        val params = WindowManager.LayoutParams(
++            WindowManager.LayoutParams.WRAP_CONTENT,
++            WindowManager.LayoutParams.WRAP_CONTENT,
++            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
++            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
++                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
++            PixelFormat.TRANSLUCENT
++        ).apply {
++            gravity = Gravity.TOP or Gravity.START
++            x = if (snapRight) {
++                (screenWidth - dpToPx(88) - edgeMarginPx).coerceAtLeast(edgeMarginPx)
++            } else {
++                edgeMarginPx
++            }
++            y = clampedY
++        }
++
++        setupTouchHandling(view, params)
++
++        try {
++            wm.addView(view, params)
++            overlayView = view
++            layoutParams = params
++            view.post {
++                val p = layoutParams ?: return@post
++                val (sw, sh) = getScreenBounds()
++                p.x = if (prefs.getBoolean(PREF_SNAP_RIGHT, true)) {
++                    (sw - view.width - edgeMarginPx).coerceAtLeast(edgeMarginPx)
++                } else {
++                    edgeMarginPx
++                }
++                p.y = clampY(p.y, sh, view.height)
++                safeUpdateViewLayout(view, p)
++            }
++            Log.i("$TAG Floating overlay pill attached")
++        } catch (e: Exception) {
++            Log.e("$TAG Failed to attach floating overlay pill: $e")
++        }
++    }
++
++    @SuppressLint("ClickableViewAccessibility")
++    private fun setupTouchHandling(view: View, params: WindowManager.LayoutParams) {
++        val touchSlop = ViewConfiguration.get(this).scaledTouchSlop
++        var downRawX = 0f
++        var downRawY = 0f
++        var startX = 0
++        var startY = 0
++        var isDragging = false
++
++        view.setOnTouchListener { v, event ->
++            val (screenWidth, screenHeight) = getScreenBounds()
++            val edgeMarginPx = dpToPx(EDGE_MARGIN_DP)
++
++            when (event.actionMasked) {
++                MotionEvent.ACTION_DOWN -> {
++                    snapAnimator?.cancel()
++                    downRawX = event.rawX
++                    downRawY = event.rawY
++                    startX = params.x
++                    startY = params.y
++                    isDragging = false
++                    true
++                }
++                MotionEvent.ACTION_MOVE -> {
++                    val dx = (event.rawX - downRawX).toInt()
++                    val dy = (event.rawY - downRawY).toInt()
++                    if (!isDragging && (abs(dx) > touchSlop || abs(dy) > touchSlop)) {
++                        isDragging = true
++                    }
++                    if (isDragging) {
++                        val maxX = (screenWidth - v.width - edgeMarginPx).coerceAtLeast(edgeMarginPx)
++                        params.x = (startX + dx).coerceIn(edgeMarginPx, maxX)
++                        params.y = clampY(startY + dy, screenHeight, v.height)
++                        safeUpdateViewLayout(v, params)
++                    }
++                    true
++                }
++                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
++                    if (isDragging) {
++                        snapToNearestEdge(v, params, screenWidth, edgeMarginPx)
++                    } else if (event.actionMasked == MotionEvent.ACTION_UP) {
++                        coreContext.overlayRecordController.toggleRecording()
++                    }
++                    true
++                }
++                else -> false
++            }
++        }
++    }
++
++    private fun snapToNearestEdge(
++        view: View,
++        params: WindowManager.LayoutParams,
++        screenWidth: Int,
++        edgeMarginPx: Int
++    ) {
++        val maxX = (screenWidth - view.width - edgeMarginPx).coerceAtLeast(edgeMarginPx)
++        val centerX = params.x + view.width / 2
++        val snapRight = centerX >= screenWidth / 2
++        val targetX = if (snapRight) maxX else edgeMarginPx
++
++        prefs.edit()
++            .putBoolean(PREF_SNAP_RIGHT, snapRight)
++            .putInt(PREF_POS_Y_PX, params.y)
++            .apply()
++
++        snapAnimator?.cancel()
++        snapAnimator = ValueAnimator.ofInt(params.x, targetX).apply {
++            duration = SNAP_ANIMATION_MS
++            interpolator = DecelerateInterpolator()
++            addUpdateListener { animator ->
++                params.x = animator.animatedValue as Int
++                safeUpdateViewLayout(view, params)
++            }
++            start()
++        }
++    }
++
++    private fun updateOverlayUi() {
++        val view = overlayView ?: return
++        if (isRecording) {
++            view.setBackgroundResource(R.drawable.bg_overlay_record_pill_active)
++            iconView?.setImageResource(R.drawable.ic_overlay_record_stop)
++            view.alpha = 1.0f
++            startTimer()
++        } else {
++            stopTimer()
++            view.setBackgroundResource(R.drawable.bg_overlay_record_pill)
++            iconView?.setImageResource(R.drawable.ic_overlay_record_dot)
++            view.alpha = if (canRecord) 0.95f else 0.7f
++        }
++        updateLabelText()
++    }
++
++    private fun updateLabelText() {
++        val label = labelView ?: return
++        if (isRecording && recordingStartElapsedMs > 0L) {
++            val elapsedSec = ((SystemClock.elapsedRealtime() - recordingStartElapsedMs) / 1000L)
++                .coerceAtLeast(0L)
++            val minutes = elapsedSec / 60L
++            val seconds = elapsedSec % 60L
++            label.text = String.format(Locale.US, "%02d:%02d", minutes, seconds)
++        } else if (isRecording) {
++            label.text = getString(R.string.overlay_record_pill_recording)
++        } else {
++            label.text = getString(R.string.overlay_record_pill_idle)
++        }
++    }
++
++    private fun startTimer() {
++        stopTimer()
++        mainHandler.post(timerRunnable)
++    }
++
++    private fun stopTimer() {
++        mainHandler.removeCallbacks(timerRunnable)
++    }
++
++    private fun cleanupOverlayAndStop() {
++        stopTimer()
++        snapAnimator?.cancel()
++        snapAnimator = null
++        removeOverlayView()
++        try {
++            ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
++        } catch (e: Exception) {
++            Log.w("$TAG Error stopping foreground state: $e")
++        }
++        stopSelf()
++    }
++
++    private fun removeOverlayView() {
++        val view = overlayView ?: return
++        overlayView = null
++        iconView = null
++        labelView = null
++        layoutParams = null
++        try {
++            windowManager?.removeViewImmediate(view)
++        } catch (e: Exception) {
++            Log.w("$TAG Error removing overlay view: $e")
++        }
++    }
++
++    private fun safeUpdateViewLayout(view: View, params: WindowManager.LayoutParams) {
++        if (overlayView !== view) return
++        try {
++            windowManager?.updateViewLayout(view, params)
++        } catch (e: Exception) {
++            Log.w("$TAG Error updating overlay layout: $e")
++        }
++    }
++
++    private fun getScreenBounds(): Pair<Int, Int> {
++        val wm = windowManager ?: return Pair(resources.displayMetrics.widthPixels, resources.displayMetrics.heightPixels)
++        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
++            val bounds = wm.currentWindowMetrics.bounds
++            Pair(bounds.width(), bounds.height())
++        } else {
++            val dm = DisplayMetrics()
++            @Suppress("DEPRECATION")
++            wm.defaultDisplay.getMetrics(dm)
++            Pair(dm.widthPixels, dm.heightPixels)
++        }
++    }
++
++    private fun clampY(rawY: Int, screenHeight: Int, viewHeight: Int): Int {
++        val minY = dpToPx(TOP_MARGIN_DP)
++        val maxY = (screenHeight - viewHeight - dpToPx(BOTTOM_MARGIN_DP)).coerceAtLeast(minY)
++        return rawY.coerceIn(minY, maxY)
++    }
++
++    private fun dpToPx(dp: Int): Int {
++        return (dp * resources.displayMetrics.density + 0.5f).toInt()
++    }
++}
+diff --git a/app/src/main/java/org/linphone/ui/main/settings/fragment/SettingsFragment.kt b/app/src/main/java/org/linphone/ui/main/settings/fragment/SettingsFragment.kt
+index c7d6687..3cdaeb7 100644
+--- a/app/src/main/java/org/linphone/ui/main/settings/fragment/SettingsFragment.kt
++++ b/app/src/main/java/org/linphone/ui/main/settings/fragment/SettingsFragment.kt
+@@ -157,6 +157,10 @@ class SettingsFragment : GenericMainFragment() {
+             }
+         }
+ 
++        binding.callsSettings.overlayRecordPermission.setOnClickListener {
++            coreContext.overlayRecordController.openOverlayPermissionSettings(requireContext())
++        }
++
+         binding.setAdvancedCallSettingsClickListener {
+             if (findNavController().currentDestination?.id == R.id.settingsFragment) {
+                 val action = SettingsFragmentDirections.actionSettingsFragmentToSettingsAdvancedCallFragment()
+diff --git a/app/src/main/res/drawable/bg_overlay_record_pill.xml b/app/src/main/res/drawable/bg_overlay_record_pill.xml
+new file mode 100644
+index 0000000..3c03d2f
+--- /dev/null
++++ b/app/src/main/res/drawable/bg_overlay_record_pill.xml
+@@ -0,0 +1,9 @@
++<?xml version="1.0" encoding="utf-8"?>
++<shape xmlns:android="http://schemas.android.com/apk/res/android"
++    android:shape="rectangle">
++    <solid android:color="#CC1E1E24" />
++    <corners android:radius="24dp" />
++    <stroke
++        android:width="1dp"
++        android:color="#40FFFFFF" />
++</shape>
+diff --git a/app/src/main/res/drawable/bg_overlay_record_pill_active.xml b/app/src/main/res/drawable/bg_overlay_record_pill_active.xml
+new file mode 100644
+index 0000000..2cece9b
+--- /dev/null
++++ b/app/src/main/res/drawable/bg_overlay_record_pill_active.xml
+@@ -0,0 +1,9 @@
++<?xml version="1.0" encoding="utf-8"?>
++<shape xmlns:android="http://schemas.android.com/apk/res/android"
++    android:shape="rectangle">
++    <solid android:color="#E6D32F2F" />
++    <corners android:radius="24dp" />
++    <stroke
++        android:width="1dp"
++        android:color="#80FFFFFF" />
++</shape>
+diff --git a/app/src/main/res/drawable/ic_overlay_record_dot.xml b/app/src/main/res/drawable/ic_overlay_record_dot.xml
+new file mode 100644
+index 0000000..1cd8971
+--- /dev/null
++++ b/app/src/main/res/drawable/ic_overlay_record_dot.xml
+@@ -0,0 +1,8 @@
++<?xml version="1.0" encoding="utf-8"?>
++<shape xmlns:android="http://schemas.android.com/apk/res/android"
++    android:shape="oval">
++    <size
++        android:width="10dp"
++        android:height="10dp" />
++    <solid android:color="#FFFF3B30" />
++</shape>
+diff --git a/app/src/main/res/drawable/ic_overlay_record_stop.xml b/app/src/main/res/drawable/ic_overlay_record_stop.xml
+new file mode 100644
+index 0000000..96c3d71
+--- /dev/null
++++ b/app/src/main/res/drawable/ic_overlay_record_stop.xml
+@@ -0,0 +1,9 @@
++<?xml version="1.0" encoding="utf-8"?>
++<shape xmlns:android="http://schemas.android.com/apk/res/android"
++    android:shape="rectangle">
++    <size
++        android:width="10dp"
++        android:height="10dp" />
++    <corners android:radius="2dp" />
++    <solid android:color="#FFFFFFFF" />
++</shape>
+diff --git a/app/src/main/res/layout/settings_calls.xml b/app/src/main/res/layout/settings_calls.xml
+index 373a924..5784578 100644
+--- a/app/src/main/res/layout/settings_calls.xml
++++ b/app/src/main/res/layout/settings_calls.xml
+@@ -252,6 +252,25 @@
+             app:layout_constraintStart_toStartOf="parent"
+             app:layout_constraintTop_toBottomOf="@id/change_ringtone" />
+ 
++        <androidx.appcompat.widget.AppCompatTextView
++            android:id="@+id/overlay_record_permission"
++            style="@style/settings_title_style"
++            android:layout_width="0dp"
++            android:layout_height="wrap_content"
++            android:layout_marginStart="16dp"
++            android:layout_marginTop="20dp"
++            android:layout_marginEnd="16dp"
++            android:background="@drawable/squircle_transparent_button_background"
++            android:drawableEnd="@drawable/arrow_square_out"
++            android:drawableTint="?attr/color_main2_600"
++            android:paddingTop="5dp"
++            android:paddingBottom="5dp"
++            android:text="@string/settings_calls_overlay_record_permission_title"
++            app:layout_constraintEnd_toEndOf="parent"
++            app:layout_constraintHorizontal_bias="0.0"
++            app:layout_constraintStart_toStartOf="parent"
++            app:layout_constraintTop_toBottomOf="@id/native_dialer_accounts" />
++
+         <androidx.appcompat.widget.AppCompatTextView
+             style="@style/settings_title_style"
+             android:id="@+id/advanced_call_settings"
+@@ -271,7 +290,7 @@
+             app:layout_constraintHorizontal_bias="1"
+             app:layout_constraintStart_toStartOf="parent"
+             app:layout_constraintEnd_toEndOf="parent"
+-            app:layout_constraintTop_toBottomOf="@id/native_dialer_accounts"/>
++            app:layout_constraintTop_toBottomOf="@id/overlay_record_permission"/>
+ 
+     </androidx.constraintlayout.widget.ConstraintLayout>
+ 
+diff --git a/app/src/main/res/layout/view_overlay_record_pill.xml b/app/src/main/res/layout/view_overlay_record_pill.xml
+new file mode 100644
+index 0000000..9a8ba80
+--- /dev/null
++++ b/app/src/main/res/layout/view_overlay_record_pill.xml
+@@ -0,0 +1,33 @@
++<?xml version="1.0" encoding="utf-8"?>
++<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
++    android:id="@+id/overlay_record_pill_root"
++    android:layout_width="wrap_content"
++    android:layout_height="wrap_content"
++    android:background="@drawable/bg_overlay_record_pill"
++    android:elevation="6dp"
++    android:gravity="center_vertical"
++    android:orientation="horizontal"
++    android:paddingStart="12dp"
++    android:paddingTop="8dp"
++    android:paddingEnd="12dp"
++    android:paddingBottom="8dp">
++
++    <ImageView
++        android:id="@+id/overlay_record_icon"
++        android:layout_width="12dp"
++        android:layout_height="12dp"
++        android:contentDescription="@null"
++        android:src="@drawable/ic_overlay_record_dot" />
++
++    <TextView
++        android:id="@+id/overlay_record_label"
++        android:layout_width="wrap_content"
++        android:layout_height="wrap_content"
++        android:layout_marginStart="6dp"
++        android:includeFontPadding="false"
++        android:text="@string/overlay_record_pill_idle"
++        android:textColor="#FFFFFFFF"
++        android:textSize="13sp"
++        android:textStyle="bold" />
++
++</LinearLayout>
+diff --git a/app/src/main/res/values/strings_overlay_record.xml b/app/src/main/res/values/strings_overlay_record.xml
+new file mode 100644
+index 0000000..936f946
+--- /dev/null
++++ b/app/src/main/res/values/strings_overlay_record.xml
+@@ -0,0 +1,14 @@
++<?xml version="1.0" encoding="utf-8"?>
++<resources>
++    <string name="overlay_record_channel_name">Linphone call recording overlay</string>
++    <string name="overlay_record_notif_title">Linphone call recording</string>
++    <string name="overlay_record_notif_ready">Floating button ready for active Linphone call</string>
++    <string name="overlay_record_notif_recording">Recording active Linphone call</string>
++    <string name="overlay_record_action_start">Start REC</string>
++    <string name="overlay_record_action_stop">Stop REC</string>
++    <string name="overlay_record_pill_idle">REC</string>
++    <string name="overlay_record_pill_recording">00:00</string>
++    <string name="overlay_record_permission_notif_title">Enable floating call recording button</string>
++    <string name="overlay_record_permission_notif_text">Tap to grant display over other apps permission for Linphone</string>
++    <string name="settings_calls_overlay_record_permission_title">Floating call recording overlay permission</string>
++</resources>

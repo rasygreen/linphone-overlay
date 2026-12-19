@@ -1,0 +1,839 @@
+diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
+index 7ea87e8..71c2a4b 100644
+--- a/app/src/main/AndroidManifest.xml
++++ b/app/src/main/AndroidManifest.xml
+@@ -175,6 +175,16 @@
+ 
+         <!-- Services -->
+ 
++        <service
++            android:name=".telecom.nativecall.LinphoneConnectionService"
++            android:label="@string/app_name"
++            android:permission="android.permission.BIND_TELECOM_CONNECTION_SERVICE"
++            android:exported="true">
++            <intent-filter>
++                <action android:name="android.telecom.ConnectionService" />
++            </intent-filter>
++        </service>
++
+         <service
+             android:name=".core.CoreInCallService"
+             android:exported="false"
+diff --git a/app/src/main/java/org/linphone/core/CoreContext.kt b/app/src/main/java/org/linphone/core/CoreContext.kt
+index 1a879b2..7e19d2c 100644
+--- a/app/src/main/java/org/linphone/core/CoreContext.kt
++++ b/app/src/main/java/org/linphone/core/CoreContext.kt
+@@ -53,6 +53,7 @@ import org.linphone.contacts.ContactsManager
+ import org.linphone.core.tools.Log
+ import org.linphone.notifications.NotificationsManager
+ import org.linphone.telecom.TelecomManager
++import org.linphone.telecom.nativecall.NativeDialerTelecomManager
+ import org.linphone.utils.ActivityMonitor
+ import org.linphone.utils.AppUtils
+ import org.linphone.utils.AudioUtils
+@@ -79,6 +80,8 @@ class CoreContext
+ 
+     val telecomManager = TelecomManager(context)
+ 
++    val nativeDialerTelecomManager = NativeDialerTelecomManager(context)
++
+     @get:AnyThread
+     val sdkVersion: String by lazy {
+         val sdkVersion = context.getString(R.string.linphone_sdk_version)
+@@ -328,6 +331,7 @@ class CoreContext
+             )
+             when (currentState) {
+                 Call.State.IncomingReceived -> {
++                    nativeDialerTelecomManager.onIncomingCall(core, call)
+                     if (corePreferences.autoAnswerEnabled) {
+                         val autoAnswerDelay = corePreferences.autoAnswerDelay
+                         if (autoAnswerDelay == 0) {
+@@ -356,11 +360,16 @@ class CoreContext
+                     }
+                 }
+                 Call.State.OutgoingInit -> {
++                    nativeDialerTelecomManager.onOutgoingCallCreated(call)
+                     val conferenceInfo = core.findConferenceInformationFromUri(call.remoteAddress)
+                     // Do not show outgoing call view for conference calls, wait for connected state
+                     if (conferenceInfo == null) {
+-                        postOnMainThread {
+-                            showCallActivity()
++                        if (!nativeDialerTelecomManager.isCallManagedByNativeTelecom(call)) {
++                            postOnMainThread {
++                                showCallActivity()
++                            }
++                        } else {
++                            Log.i("$TAG Outgoing call is managed by native ConnectionService, skipping CallActivity")
+                         }
+                     } else {
+                         Log.i(
+@@ -375,8 +384,12 @@ class CoreContext
+                     }
+                 }
+                 Call.State.Connected -> {
+-                    postOnMainThread {
+-                        showCallActivity()
++                    if (!nativeDialerTelecomManager.isCallManagedByNativeTelecom(call)) {
++                        postOnMainThread {
++                            showCallActivity()
++                        }
++                    } else {
++                        Log.i("$TAG Connected call is managed by native ConnectionService, keeping system InCallUI")
+                     }
+ 
+                     if (previousCallState == Call.State.IncomingEarlyMedia && core.ringDuringIncomingEarlyMedia && !LinphoneUtils.isVideoEnabled(call)) {
+@@ -430,6 +443,7 @@ class CoreContext
+                 }
+             }
+ 
++            nativeDialerTelecomManager.onCallStateChanged(core, call, currentState)
+             previousCallState = currentState
+         }
+ 
+@@ -459,6 +473,7 @@ class CoreContext
+         @WorkerThread
+         override fun onLastCallEnded(core: Core) {
+             Log.i("$TAG Last call ended")
++            nativeDialerTelecomManager.onLastCallEnded()
+             val currentCamera = core.videoDevice
+             if (currentCamera != "FrontFacingCamera") {
+                 val frontFacing = core.videoDevicesList.find { it == "FrontFacingCamera" }
+@@ -803,6 +818,7 @@ class CoreContext
+         }
+ 
+         contactsManager.onCoreStarted(core)
++        nativeDialerTelecomManager.onCoreStarted(core)
+         telecomManager.onCoreStarted(core)
+         notificationsManager.onCoreStarted(core, oldVersion < 600000) // Re-create channels when migrating from a non 6.0 version
+         Log.i("$TAG Started contacts, telecom & notifications managers")
+@@ -831,6 +847,7 @@ class CoreContext
+     private fun onCoreStopped() {
+         Log.w("$TAG Core is being shut down, notifying managers so they can remove their listeners and do some cleanup if needed")
+         contactsManager.onCoreStopped(core)
++        nativeDialerTelecomManager.onCoreStopped(core)
+         telecomManager.onCoreStopped(core)
+         notificationsManager.onCoreStopped(core)
+     }
+diff --git a/app/src/main/java/org/linphone/telecom/TelecomManager.kt b/app/src/main/java/org/linphone/telecom/TelecomManager.kt
+index 331945c..eabfece 100644
+--- a/app/src/main/java/org/linphone/telecom/TelecomManager.kt
++++ b/app/src/main/java/org/linphone/telecom/TelecomManager.kt
+@@ -66,6 +66,10 @@ class TelecomManager
+             message: String
+         ) {
+             if (state == Call.State.IncomingReceived || state == Call.State.OutgoingProgress) {
++                if (coreContext.nativeDialerTelecomManager.isCallManagedByNativeTelecom(call)) {
++                    Log.i("$TAG Skipping core-telecom registration, call is managed by native ConnectionService")
++                    return
++                }
+                 if (isEnabled) {
+                     onCallCreated(call)
+                 }
+diff --git a/app/src/main/java/org/linphone/telecom/nativecall/LinphoneConnectionService.kt b/app/src/main/java/org/linphone/telecom/nativecall/LinphoneConnectionService.kt
+new file mode 100644
+index 0000000..915072a
+--- /dev/null
++++ b/app/src/main/java/org/linphone/telecom/nativecall/LinphoneConnectionService.kt
+@@ -0,0 +1,159 @@
++/*
++ * Copyright (c) 2010-2026 Belledonne Communications SARL.
++ *
++ * This file is part of linphone-android
++ * (see https://www.linphone.org).
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program. If not, see <http://www.gnu.org/licenses/>.
++ */
++package org.linphone.telecom.nativecall
++
++import android.telecom.Connection
++import android.telecom.ConnectionRequest
++import android.telecom.ConnectionService
++import android.telecom.DisconnectCause
++import android.telecom.PhoneAccountHandle
++import android.telecom.TelecomManager as AndroidTelecomManager
++import org.linphone.LinphoneApplication.Companion.coreContext
++import org.linphone.core.tools.Log
++import org.linphone.utils.LinphoneUtils
++
++class LinphoneConnectionService : ConnectionService() {
++    companion object {
++        private const val TAG = "[Linphone Connection Service]"
++    }
++
++    override fun onCreateOutgoingConnection(
++        connectionManagerPhoneAccount: PhoneAccountHandle?,
++        request: ConnectionRequest?
++    ): Connection {
++        val uri = request?.address
++        if (uri == null) {
++            Log.e("$TAG Outgoing connection request missing destination URI")
++            return Connection.createFailedConnection(
++                DisconnectCause(DisconnectCause.ERROR, "Missing destination")
++            )
++        }
++
++        Log.i("$TAG Creating outgoing native connection to [$uri]")
++        val connection = LinphoneTelecomConnection().apply {
++            setAddress(uri, AndroidTelecomManager.PRESENTATION_ALLOWED)
++            setCallerDisplayName(
++                uri.schemeSpecificPart ?: uri.toString(),
++                AndroidTelecomManager.PRESENTATION_ALLOWED
++            )
++            setInitializing()
++            setDialing()
++        }
++
++        coreContext.nativeDialerTelecomManager.registerPendingOutgoingConnection(connection)
++
++        val target = if (uri.scheme.equals("tel", ignoreCase = true)) {
++            uri.schemeSpecificPart.orEmpty()
++        } else {
++            uri.toString()
++        }
++
++        coreContext.postOnCoreThread { core ->
++            if (!coreContext.isCoreAvailable() || core.defaultAccount == null) {
++                Log.e("$TAG No Linphone SIP account configured for outgoing call")
++                coreContext.postOnMainThread {
++                    connection.failAndDestroy(
++                        DisconnectCause.ERROR,
++                        "No Linphone SIP account configured"
++                    )
++                }
++                return@postOnCoreThread
++            }
++
++            val address = core.interpretUrl(target, LinphoneUtils.applyInternationalPrefix())
++            if (address == null) {
++                Log.e("$TAG Failed to interpret outgoing target [$target]")
++                coreContext.postOnMainThread {
++                    connection.failAndDestroy(
++                        DisconnectCause.INVALID_NUMBER,
++                        "Invalid SIP/phone address"
++                    )
++                }
++                return@postOnCoreThread
++            }
++
++            coreContext.startAudioCall(address)
++        }
++
++        return connection
++    }
++
++    override fun onCreateIncomingConnection(
++        connectionManagerPhoneAccount: PhoneAccountHandle?,
++        request: ConnectionRequest?
++    ): Connection {
++        val callId = request?.extras?.getString(NativeDialerTelecomManager.EXTRA_LINPHONE_CALL_ID)
++        if (callId.isNullOrEmpty()) {
++            Log.e("$TAG Incoming connection request missing Linphone call ID")
++            return Connection.createFailedConnection(
++                DisconnectCause(DisconnectCause.ERROR, "Missing call ID")
++            )
++        }
++
++        Log.i("$TAG Creating incoming native connection for call ID [$callId]")
++        val connection = LinphoneTelecomConnection().apply {
++            request.address?.let { address ->
++                setAddress(address, AndroidTelecomManager.PRESENTATION_ALLOWED)
++            }
++            setRinging()
++        }
++
++        coreContext.nativeDialerTelecomManager.attachIncomingConnection(callId, connection)
++
++        coreContext.postOnCoreThread { core ->
++            val call = core.calls.find { it.callLog.callId == callId }
++            if (call == null || LinphoneUtils.isCallEnding(call.state, true)) {
++                Log.w("$TAG Incoming call [$callId] already ended")
++                coreContext.postOnMainThread {
++                    connection.failAndDestroy(DisconnectCause.CANCELED, "Call ended")
++                }
++                return@postOnCoreThread
++            }
++
++            connection.bindCall(call)
++            val displayName = LinphoneUtils.getDisplayName(call.remoteAddress)
++            coreContext.postOnMainThread {
++                connection.setCallerDisplayName(
++                    displayName,
++                    AndroidTelecomManager.PRESENTATION_ALLOWED
++                )
++            }
++        }
++
++        return connection
++    }
++
++    override fun onCreateOutgoingConnectionFailed(
++        connectionManagerPhoneAccount: PhoneAccountHandle?,
++        request: ConnectionRequest?
++    ) {
++        Log.w("$TAG onCreateOutgoingConnectionFailed for [${request?.address}]")
++        coreContext.nativeDialerTelecomManager.clearPendingOutgoingConnection(null)
++    }
++
++    override fun onCreateIncomingConnectionFailed(
++        connectionManagerPhoneAccount: PhoneAccountHandle?,
++        request: ConnectionRequest?
++    ) {
++        val callId = request?.extras?.getString(NativeDialerTelecomManager.EXTRA_LINPHONE_CALL_ID)
++        Log.w("$TAG onCreateIncomingConnectionFailed for call ID [$callId]")
++        coreContext.nativeDialerTelecomManager.markCallIdUnmanaged(callId)
++    }
++}
+diff --git a/app/src/main/java/org/linphone/telecom/nativecall/LinphoneTelecomConnection.kt b/app/src/main/java/org/linphone/telecom/nativecall/LinphoneTelecomConnection.kt
+new file mode 100644
+index 0000000..c1771fd
+--- /dev/null
++++ b/app/src/main/java/org/linphone/telecom/nativecall/LinphoneTelecomConnection.kt
+@@ -0,0 +1,158 @@
++/*
++ * Copyright (c) 2010-2026 Belledonne Communications SARL.
++ *
++ * This file is part of linphone-android
++ * (see https://www.linphone.org).
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program. If not, see <http://www.gnu.org/licenses/>.
++ */
++package org.linphone.telecom.nativecall
++
++import android.telecom.CallAudioState
++import android.telecom.Connection
++import android.telecom.DisconnectCause
++import org.linphone.LinphoneApplication.Companion.coreContext
++import org.linphone.core.Call
++import org.linphone.core.Reason
++import org.linphone.core.tools.Log
++import org.linphone.utils.AudioUtils
++
++class LinphoneTelecomConnection : Connection() {
++    companion object {
++        private const val TAG = "[Linphone Telecom Connection]"
++    }
++
++    @Volatile
++    var linphoneCall: Call? = null
++
++    @Volatile
++    var callId: String? = null
++
++    @Volatile
++    private var disconnected = false
++
++    init {
++        connectionCapabilities = CAPABILITY_HOLD or CAPABILITY_SUPPORT_HOLD or CAPABILITY_MUTE
++        audioModeIsVoip = true
++    }
++
++    fun bindCall(call: Call) {
++        linphoneCall = call
++        val id = call.callLog.callId
++        if (!id.isNullOrEmpty()) {
++            callId = id
++        }
++    }
++
++    fun markDisconnected(state: Call.State, call: Call?) {
++        val code = when {
++            state == Call.State.Error -> DisconnectCause.ERROR
++            call?.errorInfo?.reason == Reason.Declined -> DisconnectCause.REJECTED
++            call?.errorInfo?.reason == Reason.Busy -> DisconnectCause.BUSY
++            call?.errorInfo?.reason == Reason.NotAnswered -> DisconnectCause.MISSED
++            else -> DisconnectCause.REMOTE
++        }
++        val label = call?.errorInfo?.phrase ?: state.name
++        failAndDestroy(code, label)
++    }
++
++    fun failAndDestroy(causeCode: Int, reason: String) {
++        if (disconnected) return
++        disconnected = true
++        try {
++            setDisconnected(DisconnectCause(causeCode, reason))
++            destroy()
++        } catch (e: Exception) {
++            Log.w("$TAG Error while disconnecting/destroying connection: $e")
++        } finally {
++            coreContext.nativeDialerTelecomManager.unregisterConnection(callId, this)
++        }
++    }
++
++    override fun onAnswer() {
++        Log.i("$TAG onAnswer for call [$callId]")
++        coreContext.postOnCoreThread {
++            linphoneCall?.let { call ->
++                coreContext.answerCall(call)
++            }
++        }
++    }
++
++    override fun onReject() {
++        Log.i("$TAG onReject for call [$callId]")
++        coreContext.postOnCoreThread {
++            linphoneCall?.let { call ->
++                coreContext.terminateCall(call)
++            }
++        }
++        failAndDestroy(DisconnectCause.REJECTED, "Rejected")
++    }
++
++    override fun onDisconnect() {
++        Log.i("$TAG onDisconnect for call [$callId]")
++        coreContext.postOnCoreThread {
++            linphoneCall?.let { call ->
++                coreContext.terminateCall(call)
++            }
++        }
++        failAndDestroy(DisconnectCause.LOCAL, "Local disconnect")
++    }
++
++    override fun onAbort() {
++        Log.i("$TAG onAbort for call [$callId]")
++        coreContext.postOnCoreThread {
++            linphoneCall?.let { call ->
++                coreContext.terminateCall(call)
++            }
++        }
++        failAndDestroy(DisconnectCause.CANCELED, "Aborted")
++    }
++
++    override fun onHold() {
++        Log.i("$TAG onHold for call [$callId]")
++        coreContext.postOnCoreThread {
++            linphoneCall?.pause()
++        }
++    }
++
++    override fun onUnhold() {
++        Log.i("$TAG onUnhold for call [$callId]")
++        coreContext.postOnCoreThread {
++            linphoneCall?.resume()
++        }
++    }
++
++    override fun onPlayDtmfTone(c: Char) {
++        Log.i("$TAG onPlayDtmfTone [$c] for call [$callId]")
++        coreContext.postOnCoreThread {
++            linphoneCall?.sendDtmf(c)
++        }
++    }
++
++    @Suppress("DEPRECATION")
++    override fun onCallAudioStateChanged(state: CallAudioState?) {
++        if (state == null) return
++        Log.i("$TAG onCallAudioStateChanged muted=[${state.isMuted}] route=[${state.route}]")
++        coreContext.postOnCoreThread { core ->
++            core.isMicEnabled = !state.isMuted
++            when (state.route) {
++                CallAudioState.ROUTE_SPEAKER -> AudioUtils.routeAudioToSpeaker(linphoneCall)
++                CallAudioState.ROUTE_BLUETOOTH -> AudioUtils.routeAudioToBluetooth(linphoneCall)
++                CallAudioState.ROUTE_WIRED_HEADSET -> AudioUtils.routeAudioToHeadset(linphoneCall)
++                CallAudioState.ROUTE_EARPIECE -> AudioUtils.routeAudioToEarpiece(linphoneCall)
++                else -> {}
++            }
++        }
++    }
++}
+diff --git a/app/src/main/java/org/linphone/telecom/nativecall/NativeDialerTelecomManager.kt b/app/src/main/java/org/linphone/telecom/nativecall/NativeDialerTelecomManager.kt
+new file mode 100644
+index 0000000..da31d00
+--- /dev/null
++++ b/app/src/main/java/org/linphone/telecom/nativecall/NativeDialerTelecomManager.kt
+@@ -0,0 +1,297 @@
++/*
++ * Copyright (c) 2010-2026 Belledonne Communications SARL.
++ *
++ * This file is part of linphone-android
++ * (see https://www.linphone.org).
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program. If not, see <http://www.gnu.org/licenses/>.
++ */
++package org.linphone.telecom.nativecall
++
++import android.content.ComponentName
++import android.content.Context
++import android.content.Intent
++import android.graphics.drawable.Icon
++import android.net.Uri
++import android.os.Bundle
++import android.provider.Settings
++import android.telecom.DisconnectCause
++import android.telecom.PhoneAccount
++import android.telecom.PhoneAccountHandle
++import android.telecom.TelecomManager as AndroidTelecomManager
++import androidx.annotation.AnyThread
++import androidx.annotation.WorkerThread
++import androidx.core.net.toUri
++import androidx.core.text.isDigitsOnly
++import java.util.concurrent.ConcurrentHashMap
++import java.util.concurrent.CopyOnWriteArraySet
++import org.linphone.LinphoneApplication.Companion.coreContext
++import org.linphone.R
++import org.linphone.core.Call
++import org.linphone.core.Core
++import org.linphone.core.tools.Log
++
++class NativeDialerTelecomManager(private val context: Context) {
++    companion object {
++        private const val TAG = "[Native Dialer Telecom]"
++        const val ACCOUNT_ID = "linphone_sip_provider"
++        const val EXTRA_LINPHONE_CALL_ID = "org.linphone.telecom.EXTRA_LINPHONE_CALL_ID"
++    }
++
++    private val systemTelecomManager: AndroidTelecomManager? by lazy {
++        context.getSystemService(Context.TELECOM_SERVICE) as? AndroidTelecomManager
++    }
++
++    private val connections = ConcurrentHashMap<String, LinphoneTelecomConnection>()
++    private val managedCallIds = CopyOnWriteArraySet<String>()
++
++    @Volatile
++    private var pendingOutgoingConnection: LinphoneTelecomConnection? = null
++
++    fun phoneAccountHandle(): PhoneAccountHandle {
++        return PhoneAccountHandle(
++            ComponentName(context, LinphoneConnectionService::class.java),
++            ACCOUNT_ID
++        )
++    }
++
++    @AnyThread
++    fun registerPhoneAccount() {
++        val manager = systemTelecomManager ?: return
++        try {
++            val handle = phoneAccountHandle()
++            val account = PhoneAccount.builder(handle, context.getString(R.string.app_name))
++                .setCapabilities(PhoneAccount.CAPABILITY_CALL_PROVIDER)
++                .addSupportedUriScheme(PhoneAccount.SCHEME_TEL)
++                .addSupportedUriScheme(PhoneAccount.SCHEME_SIP)
++                .setShortDescription("Linphone SIP")
++                .setIcon(Icon.createWithResource(context, R.mipmap.ic_launcher))
++                .build()
++            manager.registerPhoneAccount(account)
++            Log.i("$TAG Registered native PhoneAccount [$handle]")
++        } catch (e: Exception) {
++            Log.e("$TAG Failed to register native PhoneAccount: $e")
++        }
++    }
++
++    @AnyThread
++    fun isPhoneAccountEnabled(): Boolean {
++        val manager = systemTelecomManager ?: return false
++        return try {
++            manager.getPhoneAccount(phoneAccountHandle())?.isEnabled == true
++        } catch (e: Exception) {
++            Log.w("$TAG Unable to query PhoneAccount enabled state: $e")
++            false
++        }
++    }
++
++    @AnyThread
++    fun openCallingAccountsSettings(launchContext: Context = context): Boolean {
++        val primary = Intent(AndroidTelecomManager.ACTION_CHANGE_PHONE_ACCOUNTS).apply {
++            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
++        }
++        try {
++            launchContext.startActivity(primary)
++            return true
++        } catch (e: Exception) {
++            Log.w("$TAG ACTION_CHANGE_PHONE_ACCOUNTS failed, falling back to default apps settings: $e")
++        }
++
++        val fallback = Intent(Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS).apply {
++            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
++        }
++        return try {
++            launchContext.startActivity(fallback)
++            true
++        } catch (e: Exception) {
++            Log.e("$TAG Failed to open calling account settings fallback: $e")
++            false
++        }
++    }
++
++    fun registerPendingOutgoingConnection(connection: LinphoneTelecomConnection) {
++        pendingOutgoingConnection = connection
++        Log.i("$TAG Registered pending outgoing native connection")
++    }
++
++    fun clearPendingOutgoingConnection(connection: LinphoneTelecomConnection?) {
++        if (connection == null || pendingOutgoingConnection === connection) {
++            pendingOutgoingConnection = null
++        }
++    }
++
++    fun attachIncomingConnection(callId: String, connection: LinphoneTelecomConnection) {
++        connection.callId = callId
++        connections[callId] = connection
++        managedCallIds.add(callId)
++        Log.i("$TAG Attached incoming native connection for call ID [$callId]")
++    }
++
++    fun markCallIdUnmanaged(callId: String?) {
++        if (!callId.isNullOrEmpty()) {
++            managedCallIds.remove(callId)
++            connections.remove(callId)
++        }
++    }
++
++    fun unregisterConnection(callId: String?, connection: LinphoneTelecomConnection) {
++        if (!callId.isNullOrEmpty()) {
++            connections.remove(callId, connection)
++            managedCallIds.remove(callId)
++        }
++        clearPendingOutgoingConnection(connection)
++    }
++
++    fun isCallManagedByNativeTelecom(call: Call): Boolean {
++        val callId = call.callLog.callId.orEmpty()
++        if (callId.isNotEmpty() && managedCallIds.contains(callId)) {
++            return true
++        }
++        return call.dir == Call.Dir.Outgoing && pendingOutgoingConnection != null
++    }
++
++    @WorkerThread
++    fun onCoreStarted(core: Core) {
++        Log.i("$TAG Core started, registering native dialer PhoneAccount")
++        registerPhoneAccount()
++    }
++
++    @WorkerThread
++    fun onCoreStopped(core: Core) {
++        Log.i("$TAG Core stopped, clearing native Telecom connections")
++        val pending = pendingOutgoingConnection
++        pendingOutgoingConnection = null
++        val snapshot = ArrayList(connections.values)
++        connections.clear()
++        managedCallIds.clear()
++        coreContext.postOnMainThread {
++            pending?.failAndDestroy(DisconnectCause.LOCAL, "Core stopped")
++            snapshot.forEach { it.failAndDestroy(DisconnectCause.LOCAL, "Core stopped") }
++        }
++    }
++
++    @WorkerThread
++    fun onOutgoingCallCreated(call: Call) {
++        val pending = pendingOutgoingConnection ?: return
++        val callId = call.callLog.callId.orEmpty()
++        pending.bindCall(call)
++        if (callId.isNotEmpty()) {
++            connections[callId] = pending
++            managedCallIds.add(callId)
++            Log.i("$TAG Bound pending outgoing native connection to call ID [$callId]")
++        }
++        clearPendingOutgoingConnection(pending)
++    }
++
++    @WorkerThread
++    fun onIncomingCall(core: Core, call: Call): Boolean {
++        if (call.conference != null) {
++            return false
++        }
++        if (!isPhoneAccountEnabled()) {
++            Log.i("$TAG Native PhoneAccount is not enabled, falling back to existing flow")
++            return false
++        }
++        val manager = systemTelecomManager ?: return false
++        val callId = call.callLog.callId.orEmpty()
++        if (callId.isEmpty()) {
++            Log.w("$TAG Incoming call has empty callId, falling back")
++            return false
++        }
++
++        val remote = call.remoteAddress
++        val username = remote.username.orEmpty()
++        val incomingUri: Uri = if (username.isNotEmpty() && (username.startsWith("+") || username.isDigitsOnly())) {
++            "tel:$username".toUri()
++        } else {
++            remote.asStringUriOnly().toUri()
++        }
++
++        val extras = Bundle().apply {
++            putParcelable(AndroidTelecomManager.EXTRA_INCOMING_CALL_ADDRESS, incomingUri)
++            putString(EXTRA_LINPHONE_CALL_ID, callId)
++        }
++
++        managedCallIds.add(callId)
++        return try {
++            manager.addNewIncomingCall(phoneAccountHandle(), extras)
++            Log.i("$TAG Reported incoming call [$callId] to Android Telecom")
++            true
++        } catch (se: SecurityException) {
++            managedCallIds.remove(callId)
++            Log.w("$TAG SecurityException reporting incoming call, falling back: $se")
++            false
++        } catch (e: Exception) {
++            managedCallIds.remove(callId)
++            Log.w("$TAG Exception reporting incoming call, falling back: $e")
++            false
++        }
++    }
++
++    @WorkerThread
++    fun onCallStateChanged(core: Core, call: Call, state: Call.State) {
++        if (state == Call.State.OutgoingInit || state == Call.State.OutgoingProgress) {
++            onOutgoingCallCreated(call)
++        }
++
++        val callId = call.callLog.callId.orEmpty()
++        if (callId.isEmpty()) return
++        val connection = connections[callId] ?: return
++
++        coreContext.postOnMainThread {
++            when (state) {
++                Call.State.OutgoingInit,
++                Call.State.OutgoingProgress,
++                Call.State.OutgoingRinging,
++                Call.State.OutgoingEarlyMedia -> {
++                    connection.setDialing()
++                }
++                Call.State.IncomingReceived,
++                Call.State.IncomingEarlyMedia -> {
++                    connection.setRinging()
++                }
++                Call.State.Connected,
++                Call.State.StreamsRunning -> {
++                    connection.setActive()
++                }
++                Call.State.Paused,
++                Call.State.PausedByRemote,
++                Call.State.Pausing -> {
++                    connection.setOnHold()
++                }
++                Call.State.End,
++                Call.State.Released,
++                Call.State.Error -> {
++                    connection.markDisconnected(state, call)
++                }
++                else -> {}
++            }
++        }
++    }
++
++    @WorkerThread
++    fun onLastCallEnded() {
++        val pending = pendingOutgoingConnection
++        pendingOutgoingConnection = null
++        val snapshot = ArrayList(connections.values)
++        connections.clear()
++        managedCallIds.clear()
++        if (pending != null || snapshot.isNotEmpty()) {
++            coreContext.postOnMainThread {
++                pending?.failAndDestroy(DisconnectCause.LOCAL, "Last call ended")
++                snapshot.forEach { it.failAndDestroy(DisconnectCause.LOCAL, "Last call ended") }
++            }
++        }
++    }
++}
+diff --git a/app/src/main/java/org/linphone/ui/main/settings/fragment/SettingsFragment.kt b/app/src/main/java/org/linphone/ui/main/settings/fragment/SettingsFragment.kt
+index 2bb045f..c7d6687 100644
+--- a/app/src/main/java/org/linphone/ui/main/settings/fragment/SettingsFragment.kt
++++ b/app/src/main/java/org/linphone/ui/main/settings/fragment/SettingsFragment.kt
+@@ -32,6 +32,7 @@ import android.widget.ArrayAdapter
+ import androidx.annotation.UiThread
+ import androidx.navigation.fragment.findNavController
+ import androidx.navigation.navGraphViewModels
++import org.linphone.LinphoneApplication.Companion.coreContext
+ import org.linphone.R
+ import org.linphone.compatibility.Compatibility
+ import org.linphone.core.tools.Log
+@@ -149,6 +150,13 @@ class SettingsFragment : GenericMainFragment() {
+             goBack()
+         }
+ 
++        binding.callsSettings.nativeDialerAccounts.setOnClickListener {
++            if (!coreContext.nativeDialerTelecomManager.openCallingAccountsSettings(requireContext())) {
++                val toastMessage = getString(R.string.settings_calls_native_dialer_accounts_unavailable_toast)
++                (requireActivity() as GenericActivity).showRedToast(toastMessage, R.drawable.warning_circle)
++            }
++        }
++
+         binding.setAdvancedCallSettingsClickListener {
+             if (findNavController().currentDestination?.id == R.id.settingsFragment) {
+                 val action = SettingsFragmentDirections.actionSettingsFragmentToSettingsAdvancedCallFragment()
+diff --git a/app/src/main/res/layout/settings_calls.xml b/app/src/main/res/layout/settings_calls.xml
+index b2cf416..373a924 100644
+--- a/app/src/main/res/layout/settings_calls.xml
++++ b/app/src/main/res/layout/settings_calls.xml
+@@ -233,6 +233,25 @@
+             app:layout_constraintStart_toStartOf="parent"
+             app:layout_constraintTop_toBottomOf="@id/enable_vu_meters_switch" />
+ 
++        <androidx.appcompat.widget.AppCompatTextView
++            android:id="@+id/native_dialer_accounts"
++            style="@style/settings_title_style"
++            android:layout_width="0dp"
++            android:layout_height="wrap_content"
++            android:layout_marginStart="16dp"
++            android:layout_marginTop="20dp"
++            android:layout_marginEnd="16dp"
++            android:background="@drawable/squircle_transparent_button_background"
++            android:drawableEnd="@drawable/arrow_square_out"
++            android:drawableTint="?attr/color_main2_600"
++            android:paddingTop="5dp"
++            android:paddingBottom="5dp"
++            android:text="@string/settings_calls_native_dialer_accounts_title"
++            app:layout_constraintEnd_toEndOf="parent"
++            app:layout_constraintHorizontal_bias="0.0"
++            app:layout_constraintStart_toStartOf="parent"
++            app:layout_constraintTop_toBottomOf="@id/change_ringtone" />
++
+         <androidx.appcompat.widget.AppCompatTextView
+             style="@style/settings_title_style"
+             android:id="@+id/advanced_call_settings"
+@@ -252,7 +271,7 @@
+             app:layout_constraintHorizontal_bias="1"
+             app:layout_constraintStart_toStartOf="parent"
+             app:layout_constraintEnd_toEndOf="parent"
+-            app:layout_constraintTop_toBottomOf="@id/change_ringtone"/>
++            app:layout_constraintTop_toBottomOf="@id/native_dialer_accounts"/>
+ 
+     </androidx.constraintlayout.widget.ConstraintLayout>
+ 
+diff --git a/app/src/main/res/values/strings_native_dialer.xml b/app/src/main/res/values/strings_native_dialer.xml
+new file mode 100644
+index 0000000..166711f
+--- /dev/null
++++ b/app/src/main/res/values/strings_native_dialer.xml
+@@ -0,0 +1,5 @@
++<?xml version="1.0" encoding="utf-8"?>
++<resources>
++    <string name="settings_calls_native_dialer_accounts_title">System dialer calling accounts</string>
++    <string name="settings_calls_native_dialer_accounts_unavailable_toast">Unable to open system calling account settings</string>
++</resources>

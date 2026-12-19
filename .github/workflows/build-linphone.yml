@@ -1,20 +1,33 @@
 name: Build Linphone Android Overlay
 
 on:
+  push:
+    branches:
+      - main
+    paths:
+      - "patches/**"
+      - ".github/workflows/build-linphone.yml"
   workflow_dispatch:
     inputs:
       tag:
         description: "linphone-android tag"
         default: "6.2.12"
         required: true
-      patch_file:
-        description: "Patch path inside this repo"
-        default: "patches/6.2.12-overlay.patch"
+      patches_dir:
+        description: "Patches directory inside this repo"
+        default: "patches"
         required: true
+
+concurrency:
+  group: build-linphone-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build:
     runs-on: ubuntu-latest
+    env:
+      LINPHONE_TAG: ${{ inputs.tag || '6.2.12' }}
+      PATCHES_DIR: ${{ inputs.patches_dir || 'patches' }}
     steps:
       - name: Checkout overlay repo
         uses: actions/checkout@v4
@@ -25,30 +38,104 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: BelledonneCommunications/linphone-android
-          ref: ${{ inputs.tag }}
+          ref: ${{ inputs.tag || '6.2.12' }}
           fetch-depth: 1
           path: linphone-android
 
-      - name: Apply overlay patch if non-empty
+      - name: Check & Apply Ordered Patches
         run: |
-          PATCH="overlay/${{ inputs.patch_file }}"
-          if [ -f "$PATCH" ] && [ -s "$PATCH" ]; then
-            git -C linphone-android apply --3way "../$PATCH"
-          else
-            echo "No non-empty patch found at $PATCH, building baseline."
+          set -euo pipefail
+          shopt -s nullglob
+          mapfile -t PATCHES < <(LC_ALL=C printf '%s\n' overlay/"$PATCHES_DIR"/*.patch | LC_ALL=C sort)
+          if [ "${#PATCHES[@]}" -eq 0 ] || [ ! -e "${PATCHES[0]}" ]; then
+            echo "::error::No .patch files found under overlay/$PATCHES_DIR"
+            exit 1
           fi
+
+          for PATCH in "${PATCHES[@]}"; do
+            if [ ! -s "$PATCH" ]; then
+              echo "::error::Patch file is empty: $PATCH"
+              exit 1
+            fi
+            echo "=== Checking $PATCH ==="
+            git -C linphone-android apply --check --verbose "../$PATCH"
+            echo "=== Applying $PATCH ==="
+            git -C linphone-android apply --verbose "../$PATCH"
+          done
+
+          echo "=== Resulting working tree status ==="
+          git -C linphone-android status --short
+          echo "=== Diff stat ==="
+          git -C linphone-android diff --stat
+
+      - name: Verify Key Symbols & Resources
+        run: |
+          set -euo pipefail
+          ROOT="linphone-android"
+
+          check_file() {
+            local f="$ROOT/$1"
+            if [ ! -f "$f" ]; then
+              echo "::error::Missing expected file: $1"
+              exit 1
+            fi
+            echo "OK file: $1"
+          }
+
+          check_grep() {
+            local f="$ROOT/$1"
+            local pattern="$2"
+            if ! grep -Fq "$pattern" "$f"; then
+              echo "::error::Missing pattern '$pattern' in $1"
+              exit 1
+            fi
+            echo "OK symbol: $pattern in $1"
+          }
+
+          # Manifest declarations
+          check_grep "app/src/main/AndroidManifest.xml" "LinphoneConnectionService"
+          check_grep "app/src/main/AndroidManifest.xml" "BIND_TELECOM_CONNECTION_SERVICE"
+          check_grep "app/src/main/AndroidManifest.xml" "SYSTEM_ALERT_WINDOW"
+          check_grep "app/src/main/AndroidManifest.xml" "OverlayRecordService"
+          check_grep "app/src/main/AndroidManifest.xml" "PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+
+          # Native dialer Kotlin files & hooks
+          check_file "app/src/main/java/org/linphone/telecom/nativecall/NativeDialerTelecomManager.kt"
+          check_file "app/src/main/java/org/linphone/telecom/nativecall/LinphoneConnectionService.kt"
+          check_file "app/src/main/java/org/linphone/telecom/nativecall/LinphoneTelecomConnection.kt"
+          check_grep "app/src/main/java/org/linphone/core/CoreContext.kt" "nativeDialerTelecomManager"
+          check_grep "app/src/main/java/org/linphone/telecom/TelecomManager.kt" "isCallManagedByNativeTelecom"
+
+          # Floating recording overlay Kotlin files & hooks
+          check_file "app/src/main/java/org/linphone/overlay/record/OverlayRecordController.kt"
+          check_file "app/src/main/java/org/linphone/overlay/record/OverlayRecordService.kt"
+          check_grep "app/src/main/java/org/linphone/core/CoreContext.kt" "overlayRecordController"
+
+          # Resources & settings UI entries
+          check_file "app/src/main/res/layout/view_overlay_record_pill.xml"
+          check_file "app/src/main/res/drawable/bg_overlay_record_pill.xml"
+          check_file "app/src/main/res/drawable/bg_overlay_record_pill_active.xml"
+          check_file "app/src/main/res/drawable/ic_overlay_record_dot.xml"
+          check_file "app/src/main/res/drawable/ic_overlay_record_stop.xml"
+          check_file "app/src/main/res/values/strings_native_dialer.xml"
+          check_file "app/src/main/res/values/strings_overlay_record.xml"
+          check_grep "app/src/main/res/layout/settings_calls.xml" "native_dialer_accounts"
+          check_grep "app/src/main/res/layout/settings_calls.xml" "overlay_record_permission"
+
+          echo "All symbol & resource checks passed."
 
       - name: Setup JDK
         uses: actions/setup-java@v5
         with:
           distribution: temurin
-          java-version: "17"
+          java-version: "21"
 
       - name: Prepare Android SDK & local.properties
         run: |
           SDK_DIR="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
           echo "Using SDK_DIR=$SDK_DIR"
           ls -la "$SDK_DIR"
+          ls -la "$SDK_DIR/platforms" || true
           echo "sdk.dir=$SDK_DIR" > linphone-android/local.properties
 
       - name: Cache Gradle
@@ -57,9 +144,9 @@ jobs:
           path: |
             ~/.gradle/caches
             ~/.gradle/wrapper
-          key: gradle-${{ runner.os }}-${{ inputs.tag }}-${{ hashFiles('linphone-android/**/*.gradle*', 'linphone-android/gradle/wrapper/gradle-wrapper.properties') }}
+          key: gradle-${{ runner.os }}-${{ inputs.tag || '6.2.12' }}-${{ hashFiles('linphone-android/**/*.gradle*', 'linphone-android/gradle/wrapper/gradle-wrapper.properties') }}
           restore-keys: |
-            gradle-${{ runner.os }}-${{ inputs.tag }}-
+            gradle-${{ runner.os }}-${{ inputs.tag || '6.2.12' }}-
 
       - name: Build Debug APK
         working-directory: linphone-android
@@ -70,5 +157,5 @@ jobs:
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: linphone-android-${{ inputs.tag }}-overlay-debug
+          name: linphone-android-${{ inputs.tag || '6.2.12' }}-overlay-debug
           path: linphone-android/app/build/outputs/apk/debug/*.apk
