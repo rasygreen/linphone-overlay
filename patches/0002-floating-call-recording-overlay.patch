@@ -912,12 +912,12 @@ index 0000000..e0aca8e
 +    }
 +}
 diff --git a/app/src/main/java/org/linphone/ui/main/settings/fragment/SettingsFragment.kt b/app/src/main/java/org/linphone/ui/main/settings/fragment/SettingsFragment.kt
-index 8a4e4e0..f5c9f34 100644
+index 78b96c5..905ca4e 100644
 --- a/app/src/main/java/org/linphone/ui/main/settings/fragment/SettingsFragment.kt
 +++ b/app/src/main/java/org/linphone/ui/main/settings/fragment/SettingsFragment.kt
-@@ -229,6 +229,10 @@ class SettingsFragment : GenericMainFragment() {
-         edgeSwitch.setOnClickListener { toggleEdgeGesture() }
-         binding.callsSettings.edgeLGestureTitle.setOnClickListener { toggleEdgeGesture() }
+@@ -236,6 +236,10 @@ class SettingsFragment : GenericMainFragment() {
+             coreContext.nativeDialerTelecomManager.setOutgoingRedirectPrefix(editable?.toString().orEmpty())
+         }
  
 +        binding.callsSettings.overlayRecordPermission.setOnClickListener {
 +            coreContext.overlayRecordController.openOverlayPermissionSettings(requireContext())
@@ -986,12 +986,12 @@ index 0000000..96c3d71
 +    <solid android:color="#FFFFFFFF" />
 +</shape>
 diff --git a/app/src/main/res/layout/settings_calls.xml b/app/src/main/res/layout/settings_calls.xml
-index 2cdd14d..143a3d7 100644
+index a5f2c03..250ad1f 100644
 --- a/app/src/main/res/layout/settings_calls.xml
 +++ b/app/src/main/res/layout/settings_calls.xml
-@@ -297,6 +297,25 @@
-             app:layout_constraintEnd_toEndOf="parent"
-             app:layout_constraintTop_toBottomOf="@id/native_dialer_redirection_role" />
+@@ -328,6 +328,25 @@
+             app:layout_constraintStart_toStartOf="@id/native_dialer_prefix_label"
+             app:layout_constraintTop_toBottomOf="@id/native_dialer_prefix_label" />
  
 +        <androidx.appcompat.widget.AppCompatTextView
 +            android:id="@+id/overlay_record_permission"
@@ -1010,16 +1010,16 @@ index 2cdd14d..143a3d7 100644
 +            app:layout_constraintEnd_toEndOf="parent"
 +            app:layout_constraintHorizontal_bias="0.0"
 +            app:layout_constraintStart_toStartOf="parent"
-+            app:layout_constraintTop_toBottomOf="@id/edge_l_gesture_switch" />
++            app:layout_constraintTop_toBottomOf="@id/native_dialer_prefix_input" />
 +
          <androidx.appcompat.widget.AppCompatTextView
              style="@style/settings_title_style"
              android:id="@+id/advanced_call_settings"
-@@ -316,7 +335,7 @@
+@@ -347,7 +366,7 @@
              app:layout_constraintHorizontal_bias="1"
              app:layout_constraintStart_toStartOf="parent"
              app:layout_constraintEnd_toEndOf="parent"
--            app:layout_constraintTop_toBottomOf="@id/edge_l_gesture_switch"/>
+-            app:layout_constraintTop_toBottomOf="@id/native_dialer_prefix_input"/>
 +            app:layout_constraintTop_toBottomOf="@id/overlay_record_permission"/>
  
      </androidx.constraintlayout.widget.ConstraintLayout>

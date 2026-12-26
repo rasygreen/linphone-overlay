@@ -108,6 +108,9 @@ jobs:
           check_file "app/src/main/java/org/linphone/telecom/nativecall/LinphoneCallRedirectionService.kt"
           check_file "app/src/main/java/org/linphone/telecom/nativecall/EdgeGestureOverlayManager.kt"
           check_grep "app/src/main/java/org/linphone/core/CoreContext.kt" "nativeDialerTelecomManager"
+          check_grep "app/src/main/java/org/linphone/telecom/nativecall/NativeDialerTelecomManager.kt" "resolveRedirectTargetUri"
+          check_grep "app/src/main/java/org/linphone/telecom/nativecall/NativeDialerTelecomManager.kt" "allActiveConnections"
+          check_grep "app/src/main/java/org/linphone/telecom/nativecall/NativeDialerTelecomManager.kt" "disable_ringing"
           check_grep "app/src/main/java/org/linphone/telecom/TelecomManager.kt" "isCallManagedByNativeTelecom"
           check_grep "app/src/main/java/org/linphone/notifications/NotificationsManager.kt" "isCallManagedByNativeTelecom"
 
@@ -130,6 +133,7 @@ jobs:
           check_grep "app/src/main/res/layout/settings_calls.xml" "native_dialer_accounts"
           check_grep "app/src/main/res/layout/settings_calls.xml" "native_dialer_redirection_role"
           check_grep "app/src/main/res/layout/settings_calls.xml" "edge_l_gesture_switch"
+          check_grep "app/src/main/res/layout/settings_calls.xml" "native_dialer_prefix_input"
           check_grep "app/src/main/res/layout/settings_calls.xml" "overlay_record_permission"
 
           echo "All symbol & resource checks passed."
