@@ -71,10 +71,10 @@ index ea18f68..a422410 100644
              val account = core.accountList.find { account ->
 diff --git a/app/src/main/java/org/linphone/core/p2pmux/DirectP2PMuxManager.kt b/app/src/main/java/org/linphone/core/p2pmux/DirectP2PMuxManager.kt
 new file mode 100644
-index 0000000..327b792
+index 0000000..df9f85c
 --- /dev/null
 +++ b/app/src/main/java/org/linphone/core/p2pmux/DirectP2PMuxManager.kt
-@@ -0,0 +1,818 @@
+@@ -0,0 +1,883 @@
 +package org.linphone.core.p2pmux
 +
 +import android.content.Context
@@ -128,12 +128,18 @@ index 0000000..327b792
 +        private const val P2PM_TYPE_PEER_OFFER: Byte = 2
 +        private const val P2PM_TYPE_DIRECT_PING: Byte = 3
 +        private const val P2PM_TYPE_DIRECT_PONG: Byte = 4
++        private const val P2PM_TYPE_REFLECT_REQ: Byte = 5
++        private const val P2PM_TYPE_REFLECT_RESP: Byte = 6
++        private const val P2PM_TYPE_ALT_RELAY: Byte = 7
 +        private val P2PM_MAGIC = byteArrayOf(0x50, 0x32, 0x50, 0x4D) // "P2PM"
 +
 +        private const val DEDUP_RING_SIZE = 64
 +        private const val DUAL_SWITCH_OVERLAP_MS = 250L
 +        private const val DIRECT_HEARTBEAT_MS = 500L
 +        private const val DIRECT_TIMEOUT_MS = 950L
++        private const val HELLO_IDLE_INTERVAL_MS = 1500L
++        private const val HELLO_DIRECT_KEEPALIVE_MS = 2000L
++        private const val DIRECT_PROBE_INTERVAL_MS = 500L
 +        private const val WEAK_NET_GAP_THRESHOLD_MS = 120L
 +        private const val WEAK_NET_BOOST_DURATION_MS = 5000L
 +    }
@@ -454,9 +460,15 @@ index 0000000..327b792
 +        @Volatile private var extRtcpSocket: DatagramSocket? = null
 +
 +        @Volatile private var directRtpAddr: InetSocketAddress? = null
++        @Volatile private var myReflectedAltAddr: InetSocketAddress? = null
++        @Volatile private var peerAltRelayAddr: InetSocketAddress? = null
 +        @Volatile private var useDirect: Boolean = false
 +        @Volatile private var lastDirectRecvMs: Long = 0L
 +        @Volatile private var lastDirectPongMs: Long = 0L
++        @Volatile private var lastHelloSentMs: Long = 0L
++        @Volatile private var lastDirectPingMs: Long = 0L
++        @Volatile private var lastReflectReqMs: Long = 0L
++        @Volatile private var lastAltRelaySentMs: Long = 0L
 +        @Volatile private var dualSendUntilMs: Long = 0L
 +        @Volatile private var weakBoostUntilMs: Long = 0L
 +        @Volatile private var lastRtpRecvMs: Long = 0L
@@ -496,6 +508,7 @@ index 0000000..327b792
 +            if (closed.get()) return
 +            useDirect = false
 +            directRtpAddr = null
++            myReflectedAltAddr = null
 +            weakBoostUntilMs = SystemClock.elapsedRealtime() + WEAK_NET_BOOST_DURATION_MS
 +            rotateExternalSockets(drainOld = true)
 +            sendHelloBurst(count = 5)
@@ -620,15 +633,25 @@ index 0000000..327b792
 +                    sendP2pm(P2PM_TYPE_DIRECT_PING, direct)
 +                }
 +                // Keep relay binding warm even while direct is active
-+                if ((seqGen.get() % 8) == 0) {
++                if (now - lastHelloSentMs >= HELLO_DIRECT_KEEPALIVE_MS) {
 +                    sendHelloToRelay()
 +                }
 +            } else {
-+                sendHelloToRelay()
-+                synchronized(peerCandidates) {
-+                    for (cand in peerCandidates) {
-+                        sendP2pm(P2PM_TYPE_DIRECT_PING, cand)
++                if (now - lastHelloSentMs >= HELLO_IDLE_INTERVAL_MS) {
++                    sendHelloToRelay()
++                }
++                if (now - lastDirectPingMs >= DIRECT_PROBE_INTERVAL_MS) {
++                    lastDirectPingMs = now
++                    synchronized(peerCandidates) {
++                        for (cand in peerCandidates) {
++                            sendP2pm(P2PM_TYPE_DIRECT_PING, cand)
++                        }
 +                    }
++                }
++                val alt = peerAltRelayAddr
++                if (myReflectedAltAddr == null && alt != null && now - lastReflectReqMs >= HELLO_IDLE_INTERVAL_MS) {
++                    lastReflectReqMs = now
++                    sendP2pm(P2PM_TYPE_REFLECT_REQ, alt)
 +                }
 +            }
 +        }
@@ -645,15 +668,18 @@ index 0000000..327b792
 +
 +        private fun sendHelloToRelay() {
 +            val localPort = extRtpSocket?.localPort ?: return
-+            val lanAddr = pickBestLanAddress(relayRtpAddr.address)
++            val alt = myReflectedAltAddr
++            val lanAddr = alt?.address ?: pickBestLanAddress(relayRtpAddr.address)
++            val lanPort = alt?.port ?: localPort
 +            val pkt = buildP2pmPacket(
 +                type = P2PM_TYPE_HELLO_TO_RELAY,
 +                lanAddr = lanAddr,
-+                lanPort = localPort,
++                lanPort = lanPort,
 +                pubAddr = null,
 +                pubPort = 0
 +            )
 +            val sock = extRtpSocket ?: return
++            lastHelloSentMs = SystemClock.elapsedRealtime()
 +            sendQuietly(sock, pkt, pkt.size, relayRtpAddr)
 +        }
 +
@@ -690,13 +716,52 @@ index 0000000..327b792
 +                P2PM_TYPE_PEER_OFFER -> {
 +                    val lan = parseEndpoint(buf, 24)
 +                    val pub = parseEndpoint(buf, 44)
++                    var added = false
 +                    synchronized(peerCandidates) {
-+                        if (lan != null) peerCandidates.add(lan)
-+                        if (pub != null) peerCandidates.add(pub)
++                        if (lan != null && peerCandidates.add(lan)) added = true
++                        if (pub != null && peerCandidates.add(pub)) added = true
 +                    }
-+                    if (lan != null) sendP2pm(P2PM_TYPE_DIRECT_PING, lan)
-+                    if (pub != null) sendP2pm(P2PM_TYPE_DIRECT_PING, pub)
-+                    Log.i("$TAG Received PEER_OFFER lan=[$lan] pub=[$pub]")
++                    if (added) {
++                        if (lan != null) sendP2pm(P2PM_TYPE_DIRECT_PING, lan)
++                        if (pub != null) sendP2pm(P2PM_TYPE_DIRECT_PING, pub)
++                        Log.i("$TAG Received PEER_OFFER lan=[$lan] pub=[$pub]")
++                    }
++                    // Cross-stack trigger: IPv4-only leg shares its IPv4 relay endpoint so dual-stack IPv6 peer can reflect IPv4
++                    if (relayRtpAddr.address is Inet4Address &&
++                        pub?.address is Inet6Address &&
++                        now - lastAltRelaySentMs >= HELLO_IDLE_INTERVAL_MS
++                    ) {
++                        lastAltRelaySentMs = now
++                        val altPkt = buildP2pmPacket(
++                            type = P2PM_TYPE_ALT_RELAY,
++                            lanAddr = relayRtpAddr.address,
++                            lanPort = relayRtpAddr.port,
++                            pubAddr = null,
++                            pubPort = 0
++                        )
++                        sendQuietly(sock, altPkt, altPkt.size, relayRtpAddr)
++                    }
++                }
++                P2PM_TYPE_ALT_RELAY -> {
++                    val alt = parseEndpoint(buf, 24)
++                    if (alt != null && alt.address is Inet4Address && relayRtpAddr.address is Inet6Address) {
++                        if (peerAltRelayAddr != alt) {
++                            peerAltRelayAddr = alt
++                            Log.i("$TAG Received cross-stack ALT_RELAY [$alt]")
++                        }
++                        if (myReflectedAltAddr == null && now - lastReflectReqMs >= 400L) {
++                            lastReflectReqMs = now
++                            sendP2pm(P2PM_TYPE_REFLECT_REQ, alt)
++                        }
++                    }
++                }
++                P2PM_TYPE_REFLECT_RESP -> {
++                    val reflected = parseEndpoint(buf, 44)
++                    if (reflected != null && myReflectedAltAddr != reflected) {
++                        myReflectedAltAddr = reflected
++                        Log.i("$TAG Discovered cross-stack reflexive addr [$reflected]")
++                        sendHelloToRelay()
++                    }
 +                }
 +                P2PM_TYPE_DIRECT_PING -> {
 +                    val sender = InetSocketAddress(srcAddr, srcPort)
