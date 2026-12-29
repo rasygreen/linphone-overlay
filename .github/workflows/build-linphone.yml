@@ -162,11 +162,31 @@ jobs:
           restore-keys: |
             gradle-${{ runner.os }}-${{ inputs.tag || '6.2.12' }}-
 
+      - name: Restore Fixed Debug Keystore
+        env:
+          ANDROID_DEBUG_KEYSTORE_BASE64: ${{ secrets.ANDROID_DEBUG_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$ANDROID_DEBUG_KEYSTORE_BASE64" ]; then
+            mkdir -p "$HOME/.android"
+            printf '%s' "$ANDROID_DEBUG_KEYSTORE_BASE64" | base64 -d > "$HOME/.android/debug.keystore"
+            chmod 600 "$HOME/.android/debug.keystore"
+            echo "Restored fixed debug keystore to $HOME/.android/debug.keystore"
+            keytool -list -keystore "$HOME/.android/debug.keystore" -storepass android -alias androiddebugkey | grep -E "Alias name:|SHA-256" || true
+          else
+            echo "::warning::ANDROID_DEBUG_KEYSTORE_BASE64 secret not set; Gradle will generate an ephemeral debug keystore."
+          fi
+
       - name: Build Debug APK
         working-directory: linphone-android
         run: |
           chmod +x ./gradlew
           ./gradlew --no-daemon assembleDebug
+
+      - name: Print APK Signing Fingerprint
+        run: |
+          APK_FILE=$(ls linphone-android/app/build/outputs/apk/debug/*.apk | head -n 1)
+          echo "Built APK: $APK_FILE"
+          keytool -printcert -jarfile "$APK_FILE" | grep -E "Owner:|SHA256:" || true
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
