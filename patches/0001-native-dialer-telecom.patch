@@ -1,8 +1,8 @@
 diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
-index 7ea87e8..46b36bf 100644
+index 7ea87e8..ee45d5a 100644
 --- a/app/src/main/AndroidManifest.xml
 +++ b/app/src/main/AndroidManifest.xml
-@@ -175,6 +175,25 @@
+@@ -175,6 +175,37 @@
  
          <!-- Services -->
  
@@ -24,6 +24,18 @@ index 7ea87e8..46b36bf 100644
 +                <action android:name="android.telecom.CallRedirectionService" />
 +            </intent-filter>
 +        </service>
++
++        <activity
++            android:name=".telecom.nativecall.NativeCallMicBridgeActivity"
++            android:exported="false"
++            android:excludeFromRecents="true"
++            android:finishOnTaskLaunch="true"
++            android:launchMode="singleInstance"
++            android:noHistory="true"
++            android:showWhenLocked="true"
++            android:taskAffinity=""
++            android:theme="@android:style/Theme.Translucent.NoTitleBar"
++            android:turnScreenOn="false" />
 +
          <service
              android:name=".core.CoreInCallService"
@@ -123,11 +135,69 @@ index 1a879b2..7e19d2c 100644
          telecomManager.onCoreStopped(core)
          notificationsManager.onCoreStopped(core)
      }
+diff --git a/app/src/main/java/org/linphone/core/CoreInCallService.kt b/app/src/main/java/org/linphone/core/CoreInCallService.kt
+index 12dfe51..620a23c 100644
+--- a/app/src/main/java/org/linphone/core/CoreInCallService.kt
++++ b/app/src/main/java/org/linphone/core/CoreInCallService.kt
+@@ -30,6 +30,8 @@ import org.linphone.core.tools.service.CoreService
+ class CoreInCallService : CoreService() {
+     companion object {
+         private const val TAG = "[Core InCall Service]"
++        const val ACTION_UPGRADE_NATIVE_MIC = "org.linphone.core.action.UPGRADE_NATIVE_MIC"
++        const val EXTRA_FROM_MIC_BRIDGE = "org.linphone.core.extra.FROM_MIC_BRIDGE"
+     }
+ 
+     override fun onCreate() {
+@@ -38,7 +40,14 @@ class CoreInCallService : CoreService() {
+     }
+ 
+     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+-        Log.i("$TAG onStartCommand")
++        Log.i("$TAG onStartCommand action=[${intent?.action}]")
++        if (intent?.action == ACTION_UPGRADE_NATIVE_MIC) {
++            coreContext.notificationsManager.onInCallServiceMicUpgradeRequested(
++                this,
++                intent.getBooleanExtra(EXTRA_FROM_MIC_BRIDGE, false)
++            )
++            return START_NOT_STICKY
++        }
+         coreContext.notificationsManager.onInCallServiceStarted(this)
+ 
+         return super.onStartCommand(intent, flags, startId)
 diff --git a/app/src/main/java/org/linphone/notifications/NotificationsManager.kt b/app/src/main/java/org/linphone/notifications/NotificationsManager.kt
-index 96b45af..143cdd0 100644
+index 96b45af..3e6a297 100644
 --- a/app/src/main/java/org/linphone/notifications/NotificationsManager.kt
 +++ b/app/src/main/java/org/linphone/notifications/NotificationsManager.kt
-@@ -212,23 +212,50 @@ class NotificationsManager
+@@ -43,6 +43,7 @@ import androidx.core.app.NotificationManagerCompat
+ import androidx.core.app.Person
+ import androidx.core.app.RemoteInput
+ import androidx.core.app.TaskStackBuilder
++import androidx.core.content.ContextCompat
+ import androidx.core.content.LocusIdCompat
+ import androidx.navigation.NavDeepLinkBuilder
+ import org.linphone.LinphoneApplication.Companion.coreContext
+@@ -72,6 +73,7 @@ import org.linphone.core.Friend
+ import org.linphone.core.MediaDirection
+ import org.linphone.core.RegistrationState
+ import org.linphone.core.tools.Log
++import org.linphone.telecom.nativecall.NativeCallMicBridgeActivity
+ import org.linphone.ui.main.MainActivity
+ import org.linphone.ui.main.MainActivity.Companion.ARGUMENTS_CHAT
+ import org.linphone.ui.main.MainActivity.Companion.ARGUMENTS_CONVERSATION_ID
+@@ -118,6 +120,12 @@ class NotificationsManager
+     }
+ 
+     private var currentInCallServiceNotificationId = -1
++    @Volatile
++    private var nativeCallMicFgsActive = false
++    @Volatile
++    private var nativeMicRefreshAttempted = false
++    @Volatile
++    private var nativeMicTrampolineAttempted = false
+     private var currentKeepAliveThirdPartyAccountsForegroundServiceNotificationId = -1
+ 
+     private var currentlyRingingCallRemoteAddress: Address? = null
+@@ -212,25 +220,56 @@ class NotificationsManager
              Log.i("$TAG Call state changed: [$currentState]")
              when (currentState) {
                  Call.State.IncomingReceived, Call.State.IncomingEarlyMedia -> {
@@ -176,11 +246,9 @@ index 96b45af..143cdd0 100644
 -                    showCallNotification(call, false)
 +                    if (coreContext.nativeDialerTelecomManager.isCallManagedByNativeTelecom(call)) {
 +                        Log.i(
-+                            "$TAG Connected call [${call.remoteAddress.asStringUriOnly()}] is managed by native ConnectionService, keeping dummy foreground notification"
++                            "$TAG Connected call [${call.remoteAddress.asStringUriOnly()}] is managed by native ConnectionService, upgrading dummy foreground notification with MICROPHONE"
 +                        )
-+                        if (!inCallServiceForegroundNotificationPublished) {
-+                            showDummyNotificationForCallService()
-+                        }
++                        ensureNativeCallMicrophoneForegroundService(call)
 +                    } else {
 +                        Log.i(
 +                            "$TAG Updating incoming call notification to active call for [${call.remoteAddress.asStringUriOnly()}]"
@@ -189,8 +257,26 @@ index 96b45af..143cdd0 100644
 +                    }
                  }
                  Call.State.StreamsRunning -> {
++                    if (coreContext.nativeDialerTelecomManager.isCallManagedByNativeTelecom(call)) {
++                        if (!nativeCallMicFgsActive) {
++                            ensureNativeCallMicrophoneForegroundService(call)
++                        }
++                        return
++                    }
                      val notifiable = getNotifiableForCall(call)
-@@ -303,6 +330,9 @@ class NotificationsManager
+                     if (notifiable.notificationId == currentInCallServiceNotificationId) {
+                         Log.i(
+@@ -278,6 +317,9 @@ class NotificationsManager
+         override fun onFirstCallStarted(core: Core) {
+             Log.i("$TAG First call started")
+             waitForInCallServiceForegroundToStopIt = false
++            nativeCallMicFgsActive = false
++            nativeMicRefreshAttempted = false
++            nativeMicTrampolineAttempted = false
+         }
+ 
+         @WorkerThread
+@@ -303,6 +345,9 @@ class NotificationsManager
  
              val call = core.currentCall ?: core.calls.firstOrNull()
              if (call != null) {
@@ -200,7 +286,7 @@ index 96b45af..143cdd0 100644
                  Log.i("$TAG Audio device changed, updating call [${call.remoteAddress.asStringUriOnly()}] notification")
                  val notifiable = getNotifiableForCall(call)
                  updateCallNotification(notifiable, call, null)
-@@ -583,10 +613,17 @@ class NotificationsManager
+@@ -583,10 +628,26 @@ class NotificationsManager
          coreContext.postOnCoreThread { core ->
              if (core.callsNb >= 1 && currentInCallServiceNotificationId == -1) {
                  val call = core.currentCall ?: core.calls.first()
@@ -209,10 +295,19 @@ index 96b45af..143cdd0 100644
 -                )
 -                showCallNotification(call, LinphoneUtils.isCallIncoming(call.state))
 +                if (coreContext.nativeDialerTelecomManager.isCallManagedByNativeTelecom(call)) {
++                    val mask = buildNativeCallForegroundServiceType(call, requireMic = false)
 +                    Log.i(
-+                        "$TAG At least one call is managed by native ConnectionService, starting dummy foreground notification"
++                        "$TAG At least one call is managed by native ConnectionService, starting dummy foreground notification with type(s) [${foregroundServiceTypeMaskToString(mask)}]($mask)"
 +                    )
-+                    showDummyNotificationForCallService()
++                    showDummyNotificationForCallService(mask)
++                    val activeState = call.state
++                    if (!LinphoneUtils.isCallIncoming(activeState) &&
++                        !LinphoneUtils.isCallOutgoing(activeState) &&
++                        !LinphoneUtils.isCallEnding(activeState) &&
++                        !nativeCallMicFgsActive
++                    ) {
++                        ensureNativeCallMicrophoneForegroundService(call)
++                    }
 +                } else {
 +                    Log.i(
 +                        "$TAG At least one call is running and no foreground Service notification was found, starting it using call [${call.remoteAddress.asStringUriOnly()}]"
@@ -222,6 +317,187 @@ index 96b45af..143cdd0 100644
              }
          }
      }
+@@ -986,8 +1047,116 @@ class NotificationsManager
+         }
+     }
+ 
++    @MainThread
++    fun onInCallServiceMicUpgradeRequested(service: CoreInCallService, fromBridge: Boolean) {
++        Log.i("$TAG InCallService microphone FGS upgrade requested (fromBridge=$fromBridge)")
++        inCallService = service
++        coreContext.postOnCoreThread { core ->
++            try {
++                if (core.callsNb == 0) {
++                    if (!inCallServiceForegroundNotificationPublished) {
++                        showDummyNotificationForCallService(
++                            Compatibility.FOREGROUND_SERVICE_TYPE_PHONE_CALL
++                        )
++                    }
++                    stopInCallForegroundService()
++                    return@postOnCoreThread
++                }
++                val call = core.currentCall ?: core.calls.firstOrNull()
++                val mask = buildNativeCallForegroundServiceType(call, requireMic = true)
++                val upgraded = showDummyNotificationForCallService(mask)
++                if (!upgraded && !fromBridge && !nativeMicTrampolineAttempted) {
++                    nativeMicTrampolineAttempted = true
++                    Log.w(
++                        "$TAG Failed to upgrade CoreInCallService with MICROPHONE directly, launching translucent bridge fallback"
++                    )
++                    coreContext.postOnMainThread {
++                        NativeCallMicBridgeActivity.launch(context)
++                    }
++                }
++            } finally {
++                if (fromBridge) {
++                    NativeCallMicBridgeActivity.notifyUpgradeFinished()
++                }
++            }
++        }
++    }
++
++    @AnyThread
++    fun ensureNativeCallMicrophoneForegroundService(call: Call? = null) {
++        if (ActivityCompat.checkSelfPermission(
++                context,
++                Manifest.permission.RECORD_AUDIO
++            ) != PackageManager.PERMISSION_GRANTED
++        ) {
++            return
++        }
++        if (nativeCallMicFgsActive && inCallService != null) {
++            return
++        }
++        val mask = buildNativeCallForegroundServiceType(call, requireMic = true)
++        if (inCallService != null && showDummyNotificationForCallService(mask)) {
++            return
++        }
++        if (!nativeMicRefreshAttempted) {
++            nativeMicRefreshAttempted = true
++            Log.i("$TAG Requesting CoreInCallService foreground restart/upgrade for MICROPHONE access")
++            coreContext.postOnMainThread {
++                try {
++                    val intent = Intent(context, CoreInCallService::class.java).apply {
++                        action = CoreInCallService.ACTION_UPGRADE_NATIVE_MIC
++                    }
++                    ContextCompat.startForegroundService(context, intent)
++                } catch (e: Exception) {
++                    Log.w("$TAG Failed to start CoreInCallService for MICROPHONE upgrade: $e")
++                    if (!nativeMicTrampolineAttempted) {
++                        nativeMicTrampolineAttempted = true
++                        NativeCallMicBridgeActivity.launch(context)
++                    }
++                }
++            }
++        }
++    }
++
+     @AnyThread
+-    private fun showDummyNotificationForCallService() {
++    private fun buildNativeCallForegroundServiceType(call: Call?, requireMic: Boolean): Int {
++        var mask = Compatibility.FOREGROUND_SERVICE_TYPE_PHONE_CALL
++        val callState = call?.state
++        val shouldAddMic = requireMic || (
++            callState != null &&
++                !LinphoneUtils.isCallIncoming(callState) &&
++                !LinphoneUtils.isCallOutgoing(callState) &&
++                !LinphoneUtils.isCallEnding(callState)
++            )
++        if (shouldAddMic && ActivityCompat.checkSelfPermission(
++                context,
++                Manifest.permission.RECORD_AUDIO
++            ) == PackageManager.PERMISSION_GRANTED
++        ) {
++            mask = mask or Compatibility.FOREGROUND_SERVICE_TYPE_MICROPHONE
++        }
++        if (call != null && shouldAddMic) {
++            val isSendingVideo = when (call.currentParams.videoDirection) {
++                MediaDirection.SendRecv, MediaDirection.SendOnly -> true
++                else -> false
++            }
++            if (call.currentParams.isVideoEnabled && isSendingVideo) {
++                if (ActivityCompat.checkSelfPermission(
++                        context,
++                        Manifest.permission.CAMERA
++                    ) == PackageManager.PERMISSION_GRANTED
++                ) {
++                    mask = mask or Compatibility.FOREGROUND_SERVICE_TYPE_CAMERA
++                }
++            }
++        }
++        return mask
++    }
++
++    @AnyThread
++    private fun showDummyNotificationForCallService(
++        requestedMask: Int = Compatibility.FOREGROUND_SERVICE_TYPE_PHONE_CALL
++    ): Boolean {
+         val service = inCallService
+         if (service != null) {
+             val channelId = context.getString(R.string.notification_channel_call_id)
+@@ -1015,27 +1184,49 @@ class NotificationsManager
+ 
+             if (Compatibility.isPostNotificationsPermissionGranted(context)) {
+                 Log.i(
+-                    "$TAG Service found, starting it as foreground using dummy notification ID [$DUMMY_NOTIF_ID]"
++                    "$TAG Service found, starting it as foreground using dummy notification ID [$DUMMY_NOTIF_ID] with type(s) [${foregroundServiceTypeMaskToString(requestedMask)}]($requestedMask)"
+                 )
+                 val success = Compatibility.startServiceForeground(
+                     service,
+                     DUMMY_NOTIF_ID,
+                     notification,
+-                    Compatibility.FOREGROUND_SERVICE_TYPE_PHONE_CALL
++                    requestedMask
+                 )
+                 if (success) {
+                     notificationsMap[DUMMY_NOTIF_ID] = notification
+                     currentInCallServiceNotificationId = DUMMY_NOTIF_ID
+                     inCallServiceForegroundNotificationPublished = true
++                    nativeCallMicFgsActive =
++                        (requestedMask and Compatibility.FOREGROUND_SERVICE_TYPE_MICROPHONE) != 0
+                     Log.i("$TAG Dummy notification with ID [$DUMMY_NOTIF_ID] has been used to start service as foreground")
++                    return true
+                 } else {
+-                    Log.e("$TAG Failed to start dummy call foreground Service!")
++                    Log.e("$TAG Failed to start dummy call foreground Service with mask [$requestedMask]!")
++                    if ((requestedMask and Compatibility.FOREGROUND_SERVICE_TYPE_MICROPHONE) != 0) {
++                        nativeCallMicFgsActive = false
++                        if (!inCallServiceForegroundNotificationPublished) {
++                            val fallbackOk = Compatibility.startServiceForeground(
++                                service,
++                                DUMMY_NOTIF_ID,
++                                notification,
++                                Compatibility.FOREGROUND_SERVICE_TYPE_PHONE_CALL
++                            )
++                            if (fallbackOk) {
++                                notificationsMap[DUMMY_NOTIF_ID] = notification
++                                currentInCallServiceNotificationId = DUMMY_NOTIF_ID
++                                inCallServiceForegroundNotificationPublished = true
++                            }
++                        }
++                    }
++                    return false
+                 }
+             } else {
+                 Log.e("$TAG POST_NOTIFICATIONS permission isn't granted, don't start foreground Service!")
++                return false
+             }
+         } else {
+             Log.w("$TAG Core Foreground Service hasn't started yet...")
++            return false
+         }
+     }
+ 
+@@ -1056,6 +1247,9 @@ class NotificationsManager
+             Log.w("$TAG Can't stop foreground Service & notif, no Service was found")
+         }
+         currentInCallServiceNotificationId = -1
++        nativeCallMicFgsActive = false
++        nativeMicRefreshAttempted = false
++        nativeMicTrampolineAttempted = false
+     }
+ 
+     @WorkerThread
 diff --git a/app/src/main/java/org/linphone/telecom/TelecomManager.kt b/app/src/main/java/org/linphone/telecom/TelecomManager.kt
 index 331945c..eabfece 100644
 --- a/app/src/main/java/org/linphone/telecom/TelecomManager.kt
@@ -889,10 +1165,10 @@ index 0000000..0864563
 +}
 diff --git a/app/src/main/java/org/linphone/telecom/nativecall/LinphoneTelecomConnection.kt b/app/src/main/java/org/linphone/telecom/nativecall/LinphoneTelecomConnection.kt
 new file mode 100644
-index 0000000..19bbee0
+index 0000000..936ac01
 --- /dev/null
 +++ b/app/src/main/java/org/linphone/telecom/nativecall/LinphoneTelecomConnection.kt
-@@ -0,0 +1,159 @@
+@@ -0,0 +1,160 @@
 +/*
 + * Copyright (c) 2010-2026 Belledonne Communications SARL.
 + *
@@ -980,6 +1256,7 @@ index 0000000..19bbee0
 +        Log.i("$TAG onAnswer for call [$callId]")
 +        coreContext.postOnCoreThread {
 +            linphoneCall?.let { call ->
++                coreContext.notificationsManager.ensureNativeCallMicrophoneForegroundService(call)
 +                coreContext.answerCall(call)
 +            }
 +        }
@@ -1049,6 +1326,149 @@ index 0000000..19bbee0
 +                CallAudioState.ROUTE_EARPIECE -> AudioUtils.routeAudioToEarpiece(linphoneCall)
 +                else -> {}
 +            }
++        }
++    }
++}
+diff --git a/app/src/main/java/org/linphone/telecom/nativecall/NativeCallMicBridgeActivity.kt b/app/src/main/java/org/linphone/telecom/nativecall/NativeCallMicBridgeActivity.kt
+new file mode 100644
+index 0000000..53a3a25
+--- /dev/null
++++ b/app/src/main/java/org/linphone/telecom/nativecall/NativeCallMicBridgeActivity.kt
+@@ -0,0 +1,137 @@
++/*
++ * Copyright (c) 2010-2026 Belledonne Communications SARL.
++ *
++ * This file is part of linphone-android
++ * (see https://www.linphone.org).
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program. If not, see <http://www.gnu.org/licenses/>.
++ */
++package org.linphone.telecom.nativecall
++
++import android.app.Activity
++import android.content.Context
++import android.content.Intent
++import android.os.Build
++import android.os.Bundle
++import androidx.core.content.ContextCompat
++import java.lang.ref.WeakReference
++import org.linphone.core.CoreInCallService
++import org.linphone.core.tools.Log
++
++/**
++ * Minimal translucent trampoline Activity used only as a last-resort fallback
++ * when Android 14+ blocks upgrading CoreInCallService to FOREGROUND_SERVICE_TYPE_MICROPHONE
++ * from a background/lock-screen incoming Telecom call.
++ */
++class NativeCallMicBridgeActivity : Activity() {
++    companion object {
++        private const val TAG = "[Native Call Mic Bridge]"
++        private const val AUTO_FINISH_TIMEOUT_MS = 400L
++
++        @Volatile
++        private var activeInstance: WeakReference<NativeCallMicBridgeActivity>? = null
++
++        fun launch(context: Context) {
++            try {
++                val intent = Intent(context, NativeCallMicBridgeActivity::class.java).apply {
++                    addFlags(
++                        Intent.FLAG_ACTIVITY_NEW_TASK or
++                            Intent.FLAG_ACTIVITY_NO_ANIMATION or
++                            Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS
++                    )
++                }
++                context.startActivity(intent)
++                Log.i("$TAG Launched translucent microphone bridge activity")
++            } catch (e: Exception) {
++                Log.w("$TAG Failed to launch translucent microphone bridge activity: $e")
++            }
++        }
++
++        fun notifyUpgradeFinished() {
++            val activity = activeInstance?.get() ?: return
++            activity.runOnUiThread {
++                activity.finishSilently()
++            }
++        }
++    }
++
++    private var upgradeTriggered = false
++    private val timeoutRunnable = Runnable { finishSilently() }
++
++    override fun onCreate(savedInstanceState: Bundle?) {
++        super.onCreate(savedInstanceState)
++        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
++            setShowWhenLocked(true)
++        }
++        disableOpenTransition()
++        activeInstance = WeakReference(this)
++    }
++
++    override fun onResume() {
++        super.onResume()
++        if (!upgradeTriggered) {
++            upgradeTriggered = true
++            Log.i("$TAG Requesting CoreInCallService MICROPHONE foreground upgrade from visible bridge")
++            try {
++                val serviceIntent = Intent(this, CoreInCallService::class.java).apply {
++                    action = CoreInCallService.ACTION_UPGRADE_NATIVE_MIC
++                    putExtra(CoreInCallService.EXTRA_FROM_MIC_BRIDGE, true)
++                }
++                ContextCompat.startForegroundService(this, serviceIntent)
++            } catch (e: Exception) {
++                Log.w("$TAG Failed to start CoreInCallService from bridge: $e")
++                finishSilently()
++                return
++            }
++            window?.decorView?.postDelayed(timeoutRunnable, AUTO_FINISH_TIMEOUT_MS)
++        }
++    }
++
++    private fun finishSilently() {
++        window?.decorView?.removeCallbacks(timeoutRunnable)
++        if (activeInstance?.get() === this) {
++            activeInstance = null
++        }
++        if (!isFinishing && !isDestroyed) {
++            finish()
++        }
++        disableCloseTransition()
++    }
++
++    override fun onDestroy() {
++        window?.decorView?.removeCallbacks(timeoutRunnable)
++        if (activeInstance?.get() === this) {
++            activeInstance = null
++        }
++        super.onDestroy()
++    }
++
++    private fun disableOpenTransition() {
++        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
++            overrideActivityTransition(OVERRIDE_TRANSITION_OPEN, 0, 0)
++        } else {
++            @Suppress("DEPRECATION")
++            overridePendingTransition(0, 0)
++        }
++    }
++
++    private fun disableCloseTransition() {
++        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
++            overrideActivityTransition(OVERRIDE_TRANSITION_CLOSE, 0, 0)
++        } else {
++            @Suppress("DEPRECATION")
++            overridePendingTransition(0, 0)
 +        }
 +    }
 +}
