@@ -82,10 +82,10 @@ index ea18f68..1f5f900 100644
              val account = core.accountList.find { account ->
 diff --git a/app/src/main/java/org/linphone/core/p2pmux/DirectP2PMuxManager.kt b/app/src/main/java/org/linphone/core/p2pmux/DirectP2PMuxManager.kt
 new file mode 100644
-index 0000000..088d4ea
+index 0000000..dc8a6b1
 --- /dev/null
 +++ b/app/src/main/java/org/linphone/core/p2pmux/DirectP2PMuxManager.kt
-@@ -0,0 +1,982 @@
+@@ -0,0 +1,984 @@
 +package org.linphone.core.p2pmux
 +
 +import android.content.Context
@@ -278,8 +278,9 @@ index 0000000..088d4ea
 +    }
 +
 +    fun onLastCallEnded() {
-+        activeSession?.close()
++        val session = activeSession
 +        activeSession = null
++        session?.sendHangupAndClose()
 +    }
 +
 +    private fun maybeStartSessionFromCall(call: Call) {
@@ -549,6 +550,7 @@ index 0000000..088d4ea
 +        fun sendHangupAndClose() {
 +            if (closed.get()) return
 +            if (!remoteHangupReceived.get() && hangupSent.compareAndSet(false, true)) {
++                Log.i("$TAG Sending authenticated P2P HANGUP burst for call [$callId] direct=[$directRtpAddr]")
 +                val pkt = buildP2pmPacket(
 +                    type = P2PM_TYPE_HANGUP,
 +                    lanAddr = null,
