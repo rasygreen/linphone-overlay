@@ -71,10 +71,10 @@ index ea18f68..a422410 100644
              val account = core.accountList.find { account ->
 diff --git a/app/src/main/java/org/linphone/core/p2pmux/DirectP2PMuxManager.kt b/app/src/main/java/org/linphone/core/p2pmux/DirectP2PMuxManager.kt
 new file mode 100644
-index 0000000..df9f85c
+index 0000000..4c83fcb
 --- /dev/null
 +++ b/app/src/main/java/org/linphone/core/p2pmux/DirectP2PMuxManager.kt
-@@ -0,0 +1,883 @@
+@@ -0,0 +1,911 @@
 +package org.linphone.core.p2pmux
 +
 +import android.content.Context
@@ -169,6 +169,8 @@ index 0000000..df9f85c
 +    private var connectivityManager: ConnectivityManager? = null
 +    private var networkCallback: ConnectivityManager.NetworkCallback? = null
 +    private val lastNetworkSwapMs = AtomicLong(0L)
++    @Volatile private var lastActiveNetworkHandle: Long = -1L
++    @Volatile private var lastTransportMask: Int = 0
 +
 +    fun getLocalRtpPort(): Int = localRtpPort
 +
@@ -389,6 +391,15 @@ index 0000000..df9f85c
 +        }
 +    }
 +
++    private fun transportMask(caps: NetworkCapabilities): Int {
++        var mask = 0
++        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) mask = mask or 1
++        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) mask = mask or 2
++        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) mask = mask or 4
++        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) mask = mask or 8
++        return mask
++    }
++
 +    private fun registerNetworkCallback() {
 +        try {
 +            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
@@ -396,20 +407,37 @@ index 0000000..df9f85c
 +            connectivityManager = cm
 +            val cb = object : ConnectivityManager.NetworkCallback() {
 +                override fun onAvailable(network: Network) {
-+                    handleNetworkChange("onAvailable")
++                    val handle = network.networkHandle
++                    val changed = lastActiveNetworkHandle != -1L && lastActiveNetworkHandle != handle
++                    lastActiveNetworkHandle = handle
++                    if (changed) {
++                        handleNetworkChange("onAvailable")
++                    }
 +                }
 +
 +                override fun onLost(network: Network) {
-+                    handleNetworkChange("onLost")
++                    if (lastActiveNetworkHandle == network.networkHandle) {
++                        lastActiveNetworkHandle = -1L
++                        lastTransportMask = 0
++                        handleNetworkChange("onLost")
++                    }
 +                }
 +
 +                override fun onCapabilitiesChanged(
 +                    network: Network,
 +                    networkCapabilities: NetworkCapabilities
 +                ) {
-+                    // Only trigger on actual transport change/validation
-+                    if (networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
-+                        handleNetworkChange("onCapabilitiesChanged")
++                    if (!networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
++                        return
++                    }
++                    val handle = network.networkHandle
++                    val mask = transportMask(networkCapabilities)
++                    val changed = (lastActiveNetworkHandle != -1L && lastActiveNetworkHandle != handle) ||
++                        (lastTransportMask != 0 && lastTransportMask != mask)
++                    lastActiveNetworkHandle = handle
++                    lastTransportMask = mask
++                    if (changed) {
++                        handleNetworkChange("transportChanged")
 +                    }
 +                }
 +            }
