@@ -71,10 +71,10 @@ index ea18f68..a422410 100644
              val account = core.accountList.find { account ->
 diff --git a/app/src/main/java/org/linphone/core/p2pmux/DirectP2PMuxManager.kt b/app/src/main/java/org/linphone/core/p2pmux/DirectP2PMuxManager.kt
 new file mode 100644
-index 0000000..3fb71c4
+index 0000000..327b792
 --- /dev/null
 +++ b/app/src/main/java/org/linphone/core/p2pmux/DirectP2PMuxManager.kt
-@@ -0,0 +1,817 @@
+@@ -0,0 +1,818 @@
 +package org.linphone.core.p2pmux
 +
 +import android.content.Context
@@ -119,7 +119,7 @@ index 0000000..3fb71c4
 +        private const val HEADER_MUX_PORT = "X-P2P-Mux"
 +        private const val HEADER_RELAY = "X-P2P-Relay"
 +        private const val HEADER_TOKEN = "X-P2P-Token"
-+        private const val CONTACT_PARAM_NAME = "+p2pmux"
++        private const val CONTACT_PARAM_NAME = "p2pmux"
 +
 +        // 64-byte P2PM wire protocol (matches FreeSWITCH switch_rtp.c)
 +        private const val P2PM_SIZE = 64
@@ -193,7 +193,8 @@ index 0000000..3fb71c4
 +    }
 +
 +    /**
-+     * Adds or updates `;+p2pmux=<port>` on every account's contact parameters.
++     * Adds or updates `;p2pmux=<port>` on every account's contact URI parameters
++     * so FreeSWITCH `sofia_contact` preserves it inside `<sip:...>`.
 +     * Skips rewriting when already present with the same port to avoid a re-REGISTER loop.
 +     */
 +    fun applyContactParamToAccounts(core: Core) {
@@ -204,23 +205,23 @@ index 0000000..3fb71c4
 +        for (account in core.accountList) {
 +            try {
 +                val params = account.params
-+                val current = params.contactParameters.orEmpty()
++                val current = params.contactUriParameters.orEmpty()
 +                if (current.contains(desired)) {
 +                    continue
 +                }
 +                val cleaned = current
 +                    .split(';')
 +                    .map { it.trim() }
-+                    .filter { it.isNotEmpty() && !it.startsWith("$CONTACT_PARAM_NAME=") }
++                    .filter { it.isNotEmpty() && !it.startsWith("$CONTACT_PARAM_NAME=") && !it.startsWith("+$CONTACT_PARAM_NAME=") }
 +                    .toMutableList()
 +                cleaned.add(desired)
 +                val updated = cleaned.joinToString(";")
 +                val clone = params.clone()
-+                clone.contactParameters = updated
++                clone.contactUriParameters = updated
 +                account.params = clone
-+                Log.i("$TAG Updated contactParameters for [${params.identityAddress?.asStringUriOnly()}] -> [$updated]")
++                Log.i("$TAG Updated contactUriParameters for [${params.identityAddress?.asStringUriOnly()}] -> [$updated]")
 +            } catch (e: Throwable) {
-+                Log.w("$TAG Failed to update contact param: ${e.message}")
++                Log.w("$TAG Failed to update contact URI param: ${e.message}")
 +            }
 +        }
 +    }
