@@ -1,0 +1,894 @@
+diff --git a/app/src/main/java/org/linphone/core/CoreContext.kt b/app/src/main/java/org/linphone/core/CoreContext.kt
+index ea18f68..a422410 100644
+--- a/app/src/main/java/org/linphone/core/CoreContext.kt
++++ b/app/src/main/java/org/linphone/core/CoreContext.kt
+@@ -52,6 +52,7 @@ import org.linphone.LinphoneApplication.Companion.coreContext
+ import org.linphone.LinphoneApplication.Companion.corePreferences
+ import org.linphone.compatibility.Compatibility
+ import org.linphone.contacts.ContactsManager
++import org.linphone.core.p2pmux.DirectP2PMuxManager
+ import org.linphone.core.tools.Log
+ import org.linphone.notifications.NotificationsManager
+ import org.linphone.overlay.record.OverlayRecordController
+@@ -87,6 +88,8 @@ class CoreContext
+ 
+     val overlayRecordController = OverlayRecordController(context)
+ 
++    val directP2PMuxManager = DirectP2PMuxManager(context)
++
+     @get:AnyThread
+     val sdkVersion: String by lazy {
+         val sdkVersion = context.getString(R.string.linphone_sdk_version)
+@@ -450,6 +453,7 @@ class CoreContext
+ 
+             nativeDialerTelecomManager.onCallStateChanged(core, call, currentState)
+             overlayRecordController.onCallStateChanged(core, call, currentState)
++            directP2PMuxManager.onCallStateChanged(call, currentState)
+             previousCallState = currentState
+         }
+ 
+@@ -481,6 +485,7 @@ class CoreContext
+             Log.i("$TAG Last call ended")
+             nativeDialerTelecomManager.onLastCallEnded()
+             overlayRecordController.onLastCallEnded(core)
++            directP2PMuxManager.onLastCallEnded()
+             val currentCamera = core.videoDevice
+             if (currentCamera != "FrontFacingCamera") {
+                 val frontFacing = core.videoDevicesList.find { it == "FrontFacingCamera" }
+@@ -569,6 +574,7 @@ class CoreContext
+             Log.i(
+                 "$TAG New account configured: [${account.params.identityAddress?.asStringUriOnly()}]"
+             )
++            directP2PMuxManager.applyContactParamToAccounts(core)
+             if (!account.params.isPushNotificationAvailable) {
+                 if (!corePreferences.keepServiceAlive) {
+                     Log.w(
+@@ -827,6 +833,7 @@ class CoreContext
+         contactsManager.onCoreStarted(core)
+         nativeDialerTelecomManager.onCoreStarted(core)
+         telecomManager.onCoreStarted(core)
++        directP2PMuxManager.start(core)
+         notificationsManager.onCoreStarted(core, oldVersion < 600000) // Re-create channels when migrating from a non 6.0 version
+         Log.i("$TAG Started contacts, telecom & notifications managers")
+ 
+@@ -856,6 +863,7 @@ class CoreContext
+         contactsManager.onCoreStopped(core)
+         nativeDialerTelecomManager.onCoreStopped(core)
+         overlayRecordController.onCoreStopped()
++        directP2PMuxManager.stop()
+         telecomManager.onCoreStopped(core)
+         notificationsManager.onCoreStopped(core)
+     }
+@@ -1080,6 +1088,9 @@ class CoreContext
+         }
+ 
+         params.recordFile = LinphoneUtils.getRecordingFilePathForAddress(address)
++        directP2PMuxManager.getMuxHeaderValue()?.let { muxPort ->
++            params.addCustomHeader("X-P2P-Mux", muxPort)
++        }
+ 
+         if (localAddress != null) {
+             val account = core.accountList.find { account ->
+diff --git a/app/src/main/java/org/linphone/core/p2pmux/DirectP2PMuxManager.kt b/app/src/main/java/org/linphone/core/p2pmux/DirectP2PMuxManager.kt
+new file mode 100644
+index 0000000..3fb71c4
+--- /dev/null
++++ b/app/src/main/java/org/linphone/core/p2pmux/DirectP2PMuxManager.kt
+@@ -0,0 +1,817 @@
++package org.linphone.core.p2pmux
++
++import android.content.Context
++import android.net.ConnectivityManager
++import android.net.Network
++import android.net.NetworkCapabilities
++import android.os.SystemClock
++import java.net.DatagramPacket
++import java.net.DatagramSocket
++import java.net.Inet4Address
++import java.net.Inet6Address
++import java.net.InetAddress
++import java.net.InetSocketAddress
++import java.net.NetworkInterface
++import java.nio.ByteBuffer
++import java.nio.ByteOrder
++import java.util.concurrent.Executors
++import java.util.concurrent.ScheduledExecutorService
++import java.util.concurrent.ScheduledFuture
++import java.util.concurrent.TimeUnit
++import java.util.concurrent.atomic.AtomicBoolean
++import java.util.concurrent.atomic.AtomicInteger
++import java.util.concurrent.atomic.AtomicLong
++import org.linphone.core.Call
++import org.linphone.core.Core
++import org.linphone.core.tools.Log
++
++/**
++ * Tailscale-style local loopback UDP multiplexer with parallel direct P2P hole-punching
++ * and 4-layer anti-jitter / roaming resilience.
++ *
++ * Fully transparent to ZRTP/SRTP: never decodes RTP, never sends re-INVITE,
++ * and never triggers ZRTP renegotiation.
++ */
++class DirectP2PMuxManager(private val context: Context) {
++    companion object {
++        private const val TAG = "[P2PMux]"
++
++        private const val MUX_PORT_START = 49180
++        private const val MUX_PORT_END = 49220
++
++        private const val HEADER_MUX_PORT = "X-P2P-Mux"
++        private const val HEADER_RELAY = "X-P2P-Relay"
++        private const val HEADER_TOKEN = "X-P2P-Token"
++        private const val CONTACT_PARAM_NAME = "+p2pmux"
++
++        // 64-byte P2PM wire protocol (matches FreeSWITCH switch_rtp.c)
++        private const val P2PM_SIZE = 64
++        private const val P2PM_VERSION: Byte = 1
++        private const val P2PM_TYPE_HELLO_TO_RELAY: Byte = 1
++        private const val P2PM_TYPE_PEER_OFFER: Byte = 2
++        private const val P2PM_TYPE_DIRECT_PING: Byte = 3
++        private const val P2PM_TYPE_DIRECT_PONG: Byte = 4
++        private val P2PM_MAGIC = byteArrayOf(0x50, 0x32, 0x50, 0x4D) // "P2PM"
++
++        private const val DEDUP_RING_SIZE = 64
++        private const val DUAL_SWITCH_OVERLAP_MS = 250L
++        private const val DIRECT_HEARTBEAT_MS = 500L
++        private const val DIRECT_TIMEOUT_MS = 950L
++        private const val WEAK_NET_GAP_THRESHOLD_MS = 120L
++        private const val WEAK_NET_BOOST_DURATION_MS = 5000L
++    }
++
++    private val running = AtomicBoolean(false)
++    private val scheduler: ScheduledExecutorService =
++        Executors.newSingleThreadScheduledExecutor { r ->
++            Thread(r, "P2PMux-Sched").apply { isDaemon = true }
++        }
++
++    @Volatile
++    private var localRtpPort: Int = 0
++
++    // Persistent loopback listeners (IPv4 + IPv6 for RTP and RTCP)
++    @Volatile private var rtpLoop4: DatagramSocket? = null
++    @Volatile private var rtpLoop6: DatagramSocket? = null
++    @Volatile private var rtcpLoop4: DatagramSocket? = null
++    @Volatile private var rtcpLoop6: DatagramSocket? = null
++
++    @Volatile private var lastLoopRtpClient: InetSocketAddress? = null
++    @Volatile private var lastLoopRtpIsV6: Boolean = false
++    @Volatile private var lastLoopRtcpClient: InetSocketAddress? = null
++    @Volatile private var lastLoopRtcpIsV6: Boolean = false
++
++    @Volatile private var activeSession: ActiveMuxSession? = null
++
++    private var connectivityManager: ConnectivityManager? = null
++    private var networkCallback: ConnectivityManager.NetworkCallback? = null
++    private val lastNetworkSwapMs = AtomicLong(0L)
++
++    fun getLocalRtpPort(): Int = localRtpPort
++
++    fun start(core: Core) {
++        if (running.compareAndSet(false, true)) {
++            bindLoopbackSockets()
++            registerNetworkCallback()
++            Log.i("$TAG Started local mux on loopback port [$localRtpPort]")
++        }
++        applyContactParamToAccounts(core)
++    }
++
++    fun stop() {
++        if (!running.compareAndSet(true, false)) return
++        activeSession?.close()
++        activeSession = null
++        unregisterNetworkCallback()
++        closeQuietly(rtpLoop4)
++        closeQuietly(rtpLoop6)
++        closeQuietly(rtcpLoop4)
++        closeQuietly(rtcpLoop6)
++        rtpLoop4 = null
++        rtpLoop6 = null
++        rtcpLoop4 = null
++        rtcpLoop6 = null
++        localRtpPort = 0
++        Log.i("$TAG Stopped local mux")
++    }
++
++    /**
++     * Adds or updates `;+p2pmux=<port>` on every account's contact parameters.
++     * Skips rewriting when already present with the same port to avoid a re-REGISTER loop.
++     */
++    fun applyContactParamToAccounts(core: Core) {
++        val port = localRtpPort
++        if (port <= 0) return
++
++        val desired = "$CONTACT_PARAM_NAME=$port"
++        for (account in core.accountList) {
++            try {
++                val params = account.params
++                val current = params.contactParameters.orEmpty()
++                if (current.contains(desired)) {
++                    continue
++                }
++                val cleaned = current
++                    .split(';')
++                    .map { it.trim() }
++                    .filter { it.isNotEmpty() && !it.startsWith("$CONTACT_PARAM_NAME=") }
++                    .toMutableList()
++                cleaned.add(desired)
++                val updated = cleaned.joinToString(";")
++                val clone = params.clone()
++                clone.contactParameters = updated
++                account.params = clone
++                Log.i("$TAG Updated contactParameters for [${params.identityAddress?.asStringUriOnly()}] -> [$updated]")
++            } catch (e: Throwable) {
++                Log.w("$TAG Failed to update contact param: ${e.message}")
++            }
++        }
++    }
++
++    fun getMuxHeaderValue(): String? {
++        val port = localRtpPort
++        return if (port > 0) port.toString() else null
++    }
++
++    fun onCallStateChanged(call: Call, state: Call.State) {
++        when (state) {
++            Call.State.OutgoingEarlyMedia,
++            Call.State.OutgoingRinging,
++            Call.State.IncomingEarlyMedia,
++            Call.State.Connected,
++            Call.State.StreamsRunning -> {
++                maybeStartSessionFromCall(call)
++            }
++            Call.State.End,
++            Call.State.Error,
++            Call.State.Released -> {
++                val session = activeSession
++                if (session != null && session.callId == call.callLog.callId) {
++                    Log.i("$TAG Closing mux session for call [${session.callId}] state [$state]")
++                    session.close()
++                    activeSession = null
++                }
++            }
++            else -> {}
++        }
++    }
++
++    fun onLastCallEnded() {
++        activeSession?.close()
++        activeSession = null
++    }
++
++    private fun maybeStartSessionFromCall(call: Call) {
++        if (!running.get() || localRtpPort <= 0) return
++
++        val callId = call.callLog.callId ?: return
++        val existing = activeSession
++        if (existing != null && existing.callId == callId) {
++            return
++        }
++
++        val relayHeader = call.remoteParams?.getCustomHeader(HEADER_RELAY)
++            ?.takeIf { it.isNotBlank() }
++            ?: return
++        val tokenHeader = call.remoteParams?.getCustomHeader(HEADER_TOKEN)
++            ?.takeIf { it.isNotBlank() }
++            ?: return
++
++        val parsedRelay = parseRelayHeader(relayHeader)
++        val tokenBytes = parseHexToken(tokenHeader)
++        if (parsedRelay == null || tokenBytes == null) {
++            Log.w("$TAG Ignoring invalid mux headers relay=[$relayHeader] token=[$tokenHeader]")
++            return
++        }
++
++        existing?.close()
++        val session = ActiveMuxSession(
++            callId = callId,
++            relayRtpAddr = parsedRelay.first,
++            relayRtcpAddr = parsedRelay.second,
++            token = tokenBytes
++        )
++        activeSession = session
++        session.start()
++        Log.i(
++            "$TAG Activated mux session for call [$callId] relay=[${parsedRelay.first.address.hostAddress}:${parsedRelay.first.port}]"
++        )
++    }
++
++    private fun bindLoopbackSockets() {
++        val lo4 = InetAddress.getByName("127.0.0.1")
++        val lo6 = InetAddress.getByName("::1")
++        for (port in MUX_PORT_START..MUX_PORT_END step 2) {
++            var sRtp4: DatagramSocket? = null
++            var sRtp6: DatagramSocket? = null
++            var sRtcp4: DatagramSocket? = null
++            var sRtcp6: DatagramSocket? = null
++            try {
++                sRtp4 = DatagramSocket(InetSocketAddress(lo4, port))
++                sRtcp4 = DatagramSocket(InetSocketAddress(lo4, port + 1))
++                try {
++                    sRtp6 = DatagramSocket(InetSocketAddress(lo6, port))
++                    sRtcp6 = DatagramSocket(InetSocketAddress(lo6, port + 1))
++                } catch (_: Throwable) {
++                    closeQuietly(sRtp6)
++                    closeQuietly(sRtcp6)
++                    sRtp6 = null
++                    sRtcp6 = null
++                }
++
++                rtpLoop4 = sRtp4
++                rtcpLoop4 = sRtcp4
++                rtpLoop6 = sRtp6
++                rtcpLoop6 = sRtcp6
++                localRtpPort = port
++
++                startLoopbackReader(sRtp4, isRtcp = false, isV6 = false)
++                startLoopbackReader(sRtcp4, isRtcp = true, isV6 = false)
++                if (sRtp6 != null) startLoopbackReader(sRtp6, isRtcp = false, isV6 = true)
++                if (sRtcp6 != null) startLoopbackReader(sRtcp6, isRtcp = true, isV6 = true)
++                return
++            } catch (_: Throwable) {
++                closeQuietly(sRtp4)
++                closeQuietly(sRtcp4)
++                closeQuietly(sRtp6)
++                closeQuietly(sRtcp6)
++            }
++        }
++        Log.e("$TAG Failed to bind loopback mux port in range $MUX_PORT_START..$MUX_PORT_END")
++    }
++
++    private fun startLoopbackReader(socket: DatagramSocket, isRtcp: Boolean, isV6: Boolean) {
++        Thread({
++            val buf = ByteArray(2048)
++            val pkt = DatagramPacket(buf, buf.size)
++            while (running.get() && !socket.isClosed) {
++                try {
++                    socket.receive(pkt)
++                    val addr = pkt.address ?: continue
++                    if (!addr.isLoopbackAddress) continue
++
++                    val clientAddr = InetSocketAddress(addr, pkt.port)
++                    if (isRtcp) {
++                        lastLoopRtcpClient = clientAddr
++                        lastLoopRtcpIsV6 = isV6
++                    } else {
++                        lastLoopRtpClient = clientAddr
++                        lastLoopRtpIsV6 = isV6
++                    }
++
++                    activeSession?.onOutboundFromLoopback(buf, pkt.length, isRtcp)
++                } catch (_: Throwable) {
++                    if (!running.get() || socket.isClosed) break
++                }
++            }
++        }, "P2PMux-Lo-${if (isRtcp) "RTCP" else "RTP"}-${if (isV6) "6" else "4"}").apply {
++            isDaemon = true
++            start()
++        }
++    }
++
++    private fun forwardToLoopback(data: ByteArray, length: Int, isRtcp: Boolean) {
++        val target = if (isRtcp) lastLoopRtcpClient else lastLoopRtpClient
++        val isV6 = if (isRtcp) lastLoopRtcpIsV6 else lastLoopRtpIsV6
++        val socket = if (isRtcp) {
++            if (isV6) rtcpLoop6 ?: rtcpLoop4 else rtcpLoop4 ?: rtcpLoop6
++        } else {
++            if (isV6) rtpLoop6 ?: rtpLoop4 else rtpLoop4 ?: rtpLoop6
++        }
++        if (target == null || socket == null || socket.isClosed) return
++        try {
++            socket.send(DatagramPacket(data, length, target))
++        } catch (_: Throwable) {
++        }
++    }
++
++    private fun registerNetworkCallback() {
++        try {
++            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
++                ?: return
++            connectivityManager = cm
++            val cb = object : ConnectivityManager.NetworkCallback() {
++                override fun onAvailable(network: Network) {
++                    handleNetworkChange("onAvailable")
++                }
++
++                override fun onLost(network: Network) {
++                    handleNetworkChange("onLost")
++                }
++
++                override fun onCapabilitiesChanged(
++                    network: Network,
++                    networkCapabilities: NetworkCapabilities
++                ) {
++                    // Only trigger on actual transport change/validation
++                    if (networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
++                        handleNetworkChange("onCapabilitiesChanged")
++                    }
++                }
++            }
++            cm.registerDefaultNetworkCallback(cb)
++            networkCallback = cb
++        } catch (e: Throwable) {
++            Log.w("$TAG Failed to register NetworkCallback: ${e.message}")
++        }
++    }
++
++    private fun unregisterNetworkCallback() {
++        val cm = connectivityManager
++        val cb = networkCallback
++        if (cm != null && cb != null) {
++            try {
++                cm.unregisterNetworkCallback(cb)
++            } catch (_: Throwable) {
++            }
++        }
++        networkCallback = null
++    }
++
++    private fun handleNetworkChange(reason: String) {
++        val session = activeSession ?: return
++        val now = SystemClock.elapsedRealtime()
++        val prev = lastNetworkSwapMs.get()
++        if (now - prev < 400L) return
++        if (!lastNetworkSwapMs.compareAndSet(prev, now)) return
++
++        scheduler.schedule({
++            if (activeSession === session) {
++                Log.i("$TAG Network event [$reason], rotating sockets and re-locking relay")
++                session.onNetworkChanged()
++            }
++        }, 200L, TimeUnit.MILLISECONDS)
++    }
++
++    private inner class ActiveMuxSession(
++        val callId: String,
++        val relayRtpAddr: InetSocketAddress,
++        val relayRtcpAddr: InetSocketAddress,
++        val token: ByteArray
++    ) {
++        private val closed = AtomicBoolean(false)
++        private val seqGen = AtomicInteger(1)
++
++        @Volatile private var extRtpSocket: DatagramSocket? = null
++        @Volatile private var extRtcpSocket: DatagramSocket? = null
++
++        @Volatile private var directRtpAddr: InetSocketAddress? = null
++        @Volatile private var useDirect: Boolean = false
++        @Volatile private var lastDirectRecvMs: Long = 0L
++        @Volatile private var lastDirectPongMs: Long = 0L
++        @Volatile private var dualSendUntilMs: Long = 0L
++        @Volatile private var weakBoostUntilMs: Long = 0L
++        @Volatile private var lastRtpRecvMs: Long = 0L
++
++        private val peerCandidates = mutableSetOf<InetSocketAddress>()
++        private val dedupRing = LongArray(DEDUP_RING_SIZE) { -1L }
++        private var dedupIdx = 0
++        private val dedupLock = Any()
++
++        @Volatile private var prevOutRtp: ByteArray? = null
++        @Volatile private var prevOutRtpLen: Int = 0
++
++        private var heartbeatTask: ScheduledFuture<*>? = null
++
++        fun start() {
++            rotateExternalSockets(drainOld = false)
++            sendHelloBurst(count = 5)
++            heartbeatTask = scheduler.scheduleAtFixedRate(
++                { tickHeartbeat() },
++                150L,
++                250L,
++                TimeUnit.MILLISECONDS
++            )
++        }
++
++        fun close() {
++            if (!closed.compareAndSet(false, true)) return
++            heartbeatTask?.cancel(false)
++            heartbeatTask = null
++            closeQuietly(extRtpSocket)
++            closeQuietly(extRtcpSocket)
++            extRtpSocket = null
++            extRtcpSocket = null
++        }
++
++        fun onNetworkChanged() {
++            if (closed.get()) return
++            useDirect = false
++            directRtpAddr = null
++            weakBoostUntilMs = SystemClock.elapsedRealtime() + WEAK_NET_BOOST_DURATION_MS
++            rotateExternalSockets(drainOld = true)
++            sendHelloBurst(count = 5)
++        }
++
++        private fun rotateExternalSockets(drainOld: Boolean) {
++            val oldRtp = extRtpSocket
++            val oldRtcp = extRtcpSocket
++            try {
++                val newRtp = DatagramSocket()
++                val newRtcp = DatagramSocket()
++                extRtpSocket = newRtp
++                extRtcpSocket = newRtcp
++                startExternalReader(newRtp, isRtcp = false)
++                startExternalReader(newRtcp, isRtcp = true)
++            } catch (e: Throwable) {
++                Log.w("$TAG Failed to open external UDP sockets: ${e.message}")
++            }
++            if (drainOld) {
++                scheduler.schedule({
++                    closeQuietly(oldRtp)
++                    closeQuietly(oldRtcp)
++                }, 500L, TimeUnit.MILLISECONDS)
++            } else {
++                closeQuietly(oldRtp)
++                closeQuietly(oldRtcp)
++            }
++        }
++
++        private fun startExternalReader(socket: DatagramSocket, isRtcp: Boolean) {
++            Thread({
++                val buf = ByteArray(2048)
++                val pkt = DatagramPacket(buf, buf.size)
++                while (!closed.get() && !socket.isClosed) {
++                    try {
++                        socket.receive(pkt)
++                        val len = pkt.length
++                        if (len <= 0) continue
++
++                        if (isP2pmPacket(buf, len)) {
++                            handleP2pmPacket(buf, len, pkt.address, pkt.port, socket)
++                            continue
++                        }
++
++                        val now = SystemClock.elapsedRealtime()
++                        val direct = directRtpAddr
++                        if (!isRtcp && direct != null && pkt.port == direct.port && pkt.address == direct.address) {
++                            lastDirectRecvMs = now
++                        }
++
++                        if (!isRtcp && isRtpPacket(buf, len)) {
++                            val prevRecv = lastRtpRecvMs
++                            if (prevRecv > 0L && now - prevRecv > WEAK_NET_GAP_THRESHOLD_MS) {
++                                weakBoostUntilMs = now + WEAK_NET_BOOST_DURATION_MS
++                            }
++                            lastRtpRecvMs = now
++
++                            if (isDuplicateRtp(buf)) {
++                                continue
++                            }
++                        }
++
++                        forwardToLoopback(buf, len, isRtcp)
++                    } catch (_: Throwable) {
++                        if (closed.get() || socket.isClosed) break
++                    }
++                }
++            }, "P2PMux-Ext-${if (isRtcp) "RTCP" else "RTP"}").apply {
++                isDaemon = true
++                start()
++            }
++        }
++
++        fun onOutboundFromLoopback(data: ByteArray, length: Int, isRtcp: Boolean) {
++            if (closed.get()) return
++            val sock = if (isRtcp) extRtcpSocket else extRtpSocket
++            if (sock == null || sock.isClosed) return
++
++            val relay = if (isRtcp) relayRtcpAddr else relayRtpAddr
++            val direct = if (isRtcp) null else directRtpAddr
++            val now = SystemClock.elapsedRealtime()
++
++            val sendDirect = !isRtcp && useDirect && direct != null
++            val dualOverlap = !isRtcp && (now < dualSendUntilMs || now < weakBoostUntilMs)
++
++            if (sendDirect && direct != null) {
++                sendQuietly(sock, data, length, direct)
++                if (dualOverlap) {
++                    sendQuietly(sock, data, length, relay)
++                }
++            } else {
++                sendQuietly(sock, data, length, relay)
++                if (!isRtcp && now < weakBoostUntilMs && isRtpPacket(data, length)) {
++                    // Relay-only weak-network boost: send 1 time-shifted redundant packet
++                    val prev = prevOutRtp
++                    val prevLen = prevOutRtpLen
++                    if (prev != null && prevLen > 0) {
++                        sendQuietly(sock, prev, prevLen, relay)
++                    }
++                }
++            }
++
++            if (!isRtcp && isRtpPacket(data, length)) {
++                val copy = data.copyOf(length)
++                prevOutRtp = copy
++                prevOutRtpLen = length
++            }
++        }
++
++        private fun tickHeartbeat() {
++            if (closed.get()) return
++            val now = SystemClock.elapsedRealtime()
++
++            if (useDirect) {
++                val direct = directRtpAddr
++                if (direct == null || now - lastDirectRecvMs > DIRECT_TIMEOUT_MS) {
++                    Log.w("$TAG Direct path timed out (> ${DIRECT_TIMEOUT_MS}ms), falling back to relay")
++                    useDirect = false
++                    weakBoostUntilMs = now + WEAK_NET_BOOST_DURATION_MS
++                    sendHelloBurst(count = 3)
++                } else if (now - lastDirectPongMs >= DIRECT_HEARTBEAT_MS) {
++                    sendP2pm(P2PM_TYPE_DIRECT_PING, direct)
++                }
++                // Keep relay binding warm even while direct is active
++                if ((seqGen.get() % 8) == 0) {
++                    sendHelloToRelay()
++                }
++            } else {
++                sendHelloToRelay()
++                synchronized(peerCandidates) {
++                    for (cand in peerCandidates) {
++                        sendP2pm(P2PM_TYPE_DIRECT_PING, cand)
++                    }
++                }
++            }
++        }
++
++        private fun sendHelloBurst(count: Int) {
++            for (i in 0 until count) {
++                scheduler.schedule({
++                    if (!closed.get()) {
++                        sendHelloToRelay()
++                    }
++                }, (i * 100L), TimeUnit.MILLISECONDS)
++            }
++        }
++
++        private fun sendHelloToRelay() {
++            val localPort = extRtpSocket?.localPort ?: return
++            val lanAddr = pickBestLanAddress(relayRtpAddr.address)
++            val pkt = buildP2pmPacket(
++                type = P2PM_TYPE_HELLO_TO_RELAY,
++                lanAddr = lanAddr,
++                lanPort = localPort,
++                pubAddr = null,
++                pubPort = 0
++            )
++            val sock = extRtpSocket ?: return
++            sendQuietly(sock, pkt, pkt.size, relayRtpAddr)
++        }
++
++        private fun sendP2pm(type: Byte, target: InetSocketAddress) {
++            val sock = extRtpSocket ?: return
++            val pkt = buildP2pmPacket(
++                type = type,
++                lanAddr = null,
++                lanPort = 0,
++                pubAddr = null,
++                pubPort = 0
++            )
++            sendQuietly(sock, pkt, pkt.size, target)
++        }
++
++        private fun handleP2pmPacket(
++            buf: ByteArray,
++            len: Int,
++            srcAddr: InetAddress,
++            srcPort: Int,
++            sock: DatagramSocket
++        ) {
++            if (len < P2PM_SIZE || buf[4] != P2PM_VERSION) return
++            // Constant-time token check
++            var diff = 0
++            for (i in 0 until 8) {
++                diff = diff or (buf[8 + i].toInt() xor token[i].toInt())
++            }
++            if (diff != 0) return
++
++            val type = buf[5]
++            val now = SystemClock.elapsedRealtime()
++            when (type) {
++                P2PM_TYPE_PEER_OFFER -> {
++                    val lan = parseEndpoint(buf, 24)
++                    val pub = parseEndpoint(buf, 44)
++                    synchronized(peerCandidates) {
++                        if (lan != null) peerCandidates.add(lan)
++                        if (pub != null) peerCandidates.add(pub)
++                    }
++                    if (lan != null) sendP2pm(P2PM_TYPE_DIRECT_PING, lan)
++                    if (pub != null) sendP2pm(P2PM_TYPE_DIRECT_PING, pub)
++                    Log.i("$TAG Received PEER_OFFER lan=[$lan] pub=[$pub]")
++                }
++                P2PM_TYPE_DIRECT_PING -> {
++                    val sender = InetSocketAddress(srcAddr, srcPort)
++                    synchronized(peerCandidates) { peerCandidates.add(sender) }
++                    val pong = buildP2pmPacket(
++                        type = P2PM_TYPE_DIRECT_PONG,
++                        lanAddr = null,
++                        lanPort = 0,
++                        pubAddr = null,
++                        pubPort = 0
++                    )
++                    sendQuietly(sock, pong, pong.size, sender)
++                }
++                P2PM_TYPE_DIRECT_PONG -> {
++                    val sender = InetSocketAddress(srcAddr, srcPort)
++                    lastDirectRecvMs = now
++                    lastDirectPongMs = now
++                    if (!useDirect || directRtpAddr != sender) {
++                        directRtpAddr = sender
++                        useDirect = true
++                        dualSendUntilMs = now + DUAL_SWITCH_OVERLAP_MS
++                        Log.i("$TAG Switched to direct P2P [$sender] with ${DUAL_SWITCH_OVERLAP_MS}ms overlap")
++                    }
++                }
++            }
++        }
++
++        private fun buildP2pmPacket(
++            type: Byte,
++            lanAddr: InetAddress?,
++            lanPort: Int,
++            pubAddr: InetAddress?,
++            pubPort: Int
++        ): ByteArray {
++            val buf = ByteArray(P2PM_SIZE)
++            val bb = ByteBuffer.wrap(buf).order(ByteOrder.BIG_ENDIAN)
++            bb.put(P2PM_MAGIC)
++            bb.put(P2PM_VERSION)
++            bb.put(type)
++            bb.putShort(0) // reserved
++            bb.put(token)
++            bb.putInt(seqGen.getAndIncrement())
++            bb.putInt((SystemClock.elapsedRealtime() and 0xFFFFFFFFL).toInt())
++            writeEndpoint(bb, 24, lanAddr, lanPort)
++            writeEndpoint(bb, 44, pubAddr, pubPort)
++            return buf
++        }
++
++        private fun writeEndpoint(bb: ByteBuffer, offset: Int, addr: InetAddress?, port: Int) {
++            if (addr == null || port <= 0) return
++            val raw = addr.address ?: return
++            bb.position(offset)
++            if (raw.size == 4) {
++                bb.put(4)
++                bb.put(0)
++                bb.putShort(port.toShort())
++                bb.put(raw)
++            } else if (raw.size == 16) {
++                bb.put(6)
++                bb.put(0)
++                bb.putShort(port.toShort())
++                bb.put(raw)
++            }
++        }
++
++        private fun parseEndpoint(buf: ByteArray, offset: Int): InetSocketAddress? {
++            if (offset + 20 > buf.size) return null
++            val family = buf[offset].toInt() and 0xFF
++            val port = ((buf[offset + 2].toInt() and 0xFF) shl 8) or (buf[offset + 3].toInt() and 0xFF)
++            if (port <= 0) return null
++            return try {
++                when (family) {
++                    4 -> {
++                        val ip = buf.copyOfRange(offset + 4, offset + 8)
++                        InetSocketAddress(InetAddress.getByAddress(ip), port)
++                    }
++                    6 -> {
++                        val ip = buf.copyOfRange(offset + 4, offset + 20)
++                        InetSocketAddress(InetAddress.getByAddress(ip), port)
++                    }
++                    else -> null
++                }
++            } catch (_: Throwable) {
++                null
++            }
++        }
++
++        private fun isDuplicateRtp(buf: ByteArray): Boolean {
++            val seq = ((buf[2].toInt() and 0xFF) shl 8) or (buf[3].toInt() and 0xFF)
++            val ssrc = ((buf[8].toInt() and 0xFF) shl 24) or
++                ((buf[9].toInt() and 0xFF) shl 16) or
++                ((buf[10].toInt() and 0xFF) shl 8) or
++                (buf[11].toInt() and 0xFF)
++            val key = ((ssrc.toLong() and 0xFFFFFFFFL) shl 16) or (seq.toLong() and 0xFFFFL)
++            synchronized(dedupLock) {
++                for (entry in dedupRing) {
++                    if (entry == key) return true
++                }
++                dedupRing[dedupIdx] = key
++                dedupIdx = (dedupIdx + 1) % DEDUP_RING_SIZE
++            }
++            return false
++        }
++    }
++
++    private fun isP2pmPacket(buf: ByteArray, len: Int): Boolean {
++        return len == P2PM_SIZE &&
++            buf[0] == P2PM_MAGIC[0] &&
++            buf[1] == P2PM_MAGIC[1] &&
++            buf[2] == P2PM_MAGIC[2] &&
++            buf[3] == P2PM_MAGIC[3]
++    }
++
++    private fun isRtpPacket(buf: ByteArray, len: Int): Boolean {
++        return len >= 12 && (buf[0].toInt() and 0xC0) == 0x80
++    }
++
++    private fun parseRelayHeader(header: String): Pair<InetSocketAddress, InetSocketAddress>? {
++        // Format: <ip>:<rtpPort>:<rtcpPort> (supports bracketed IPv6 [<ip>]:<rtp>:<rtcp>)
++        val trimmed = header.trim()
++        val ip: String
++        val rest: String
++        if (trimmed.startsWith("[")) {
++            val close = trimmed.indexOf(']')
++            if (close <= 1 || close + 1 >= trimmed.length || trimmed[close + 1] != ':') return null
++            ip = trimmed.substring(1, close)
++            rest = trimmed.substring(close + 2)
++        } else {
++            val lastColon = trimmed.lastIndexOf(':')
++            if (lastColon <= 0) return null
++            val secondLast = trimmed.lastIndexOf(':', lastColon - 1)
++            if (secondLast <= 0) return null
++            ip = trimmed.substring(0, secondLast)
++            rest = trimmed.substring(secondLast + 1)
++        }
++        val parts = rest.split(':')
++        if (parts.size != 2) return null
++        val rtpPort = parts[0].toIntOrNull() ?: return null
++        val rtcpPort = parts[1].toIntOrNull() ?: return null
++        if (rtpPort !in 1..65535 || rtcpPort !in 1..65535) return null
++        return try {
++            val addr = InetAddress.getByName(ip)
++            Pair(InetSocketAddress(addr, rtpPort), InetSocketAddress(addr, rtcpPort))
++        } catch (_: Throwable) {
++            null
++        }
++    }
++
++    private fun parseHexToken(hex: String): ByteArray? {
++        val clean = hex.trim()
++        if (clean.length != 16) return null
++        val out = ByteArray(8)
++        for (i in 0 until 8) {
++            val hi = clean[i * 2].digitToIntOrNull(16) ?: return null
++            val lo = clean[i * 2 + 1].digitToIntOrNull(16) ?: return null
++            out[i] = ((hi shl 4) or lo).toByte()
++        }
++        return out
++    }
++
++    private fun pickBestLanAddress(relayAddr: InetAddress): InetAddress? {
++        val preferV6 = relayAddr is Inet6Address
++        var fallback: InetAddress? = null
++        try {
++            val ifaces = NetworkInterface.getNetworkInterfaces() ?: return null
++            while (ifaces.hasMoreElements()) {
++                val iface = ifaces.nextElement()
++                if (!iface.isUp || iface.isLoopback) continue
++                val addrs = iface.inetAddresses
++                while (addrs.hasMoreElements()) {
++                    val a = addrs.nextElement()
++                    if (a.isLoopbackAddress || a.isLinkLocalAddress || a.isMulticastAddress) continue
++                    if (preferV6 && a is Inet6Address) return a
++                    if (!preferV6 && a is Inet4Address) return a
++                    if (fallback == null) fallback = a
++                }
++            }
++        } catch (_: Throwable) {
++        }
++        return fallback
++    }
++
++    private fun sendQuietly(sock: DatagramSocket, data: ByteArray, length: Int, target: InetSocketAddress) {
++        try {
++            sock.send(DatagramPacket(data, length, target))
++        } catch (_: Throwable) {
++        }
++    }
++
++    private fun closeQuietly(sock: DatagramSocket?) {
++        try {
++            sock?.close()
++        } catch (_: Throwable) {
++        }
++    }
++}
