@@ -1,5 +1,5 @@
 diff --git a/app/src/main/java/org/linphone/core/CoreContext.kt b/app/src/main/java/org/linphone/core/CoreContext.kt
-index ea18f68..a422410 100644
+index ea18f68..1f5f900 100644
 --- a/app/src/main/java/org/linphone/core/CoreContext.kt
 +++ b/app/src/main/java/org/linphone/core/CoreContext.kt
 @@ -52,6 +52,7 @@ import org.linphone.LinphoneApplication.Companion.coreContext
@@ -43,15 +43,26 @@ index ea18f68..a422410 100644
              if (!account.params.isPushNotificationAvailable) {
                  if (!corePreferences.keepServiceAlive) {
                      Log.w(
-@@ -827,6 +833,7 @@ class CoreContext
+@@ -827,6 +833,18 @@ class CoreContext
          contactsManager.onCoreStarted(core)
          nativeDialerTelecomManager.onCoreStarted(core)
          telecomManager.onCoreStarted(core)
++        directP2PMuxManager.onPeerHangupRequested = { callId ->
++            postOnCoreThread {
++                if (isCoreAvailable()) {
++                    val target = core.calls.find { it.callLog.callId == callId } ?: core.currentCall
++                    if (target != null && target.state != Call.State.End && target.state != Call.State.Released) {
++                        Log.i("$TAG Terminating call [$callId] due to authenticated P2P HANGUP")
++                        target.terminate()
++                    }
++                }
++            }
++        }
 +        directP2PMuxManager.start(core)
          notificationsManager.onCoreStarted(core, oldVersion < 600000) // Re-create channels when migrating from a non 6.0 version
          Log.i("$TAG Started contacts, telecom & notifications managers")
  
-@@ -856,6 +863,7 @@ class CoreContext
+@@ -856,6 +874,7 @@ class CoreContext
          contactsManager.onCoreStopped(core)
          nativeDialerTelecomManager.onCoreStopped(core)
          overlayRecordController.onCoreStopped()
@@ -59,7 +70,7 @@ index ea18f68..a422410 100644
          telecomManager.onCoreStopped(core)
          notificationsManager.onCoreStopped(core)
      }
-@@ -1080,6 +1088,9 @@ class CoreContext
+@@ -1080,6 +1099,9 @@ class CoreContext
          }
  
          params.recordFile = LinphoneUtils.getRecordingFilePathForAddress(address)
@@ -71,10 +82,10 @@ index ea18f68..a422410 100644
              val account = core.accountList.find { account ->
 diff --git a/app/src/main/java/org/linphone/core/p2pmux/DirectP2PMuxManager.kt b/app/src/main/java/org/linphone/core/p2pmux/DirectP2PMuxManager.kt
 new file mode 100644
-index 0000000..4c83fcb
+index 0000000..088d4ea
 --- /dev/null
 +++ b/app/src/main/java/org/linphone/core/p2pmux/DirectP2PMuxManager.kt
-@@ -0,0 +1,911 @@
+@@ -0,0 +1,982 @@
 +package org.linphone.core.p2pmux
 +
 +import android.content.Context
@@ -131,6 +142,7 @@ index 0000000..4c83fcb
 +        private const val P2PM_TYPE_REFLECT_REQ: Byte = 5
 +        private const val P2PM_TYPE_REFLECT_RESP: Byte = 6
 +        private const val P2PM_TYPE_ALT_RELAY: Byte = 7
++        private const val P2PM_TYPE_HANGUP: Byte = 8
 +        private val P2PM_MAGIC = byteArrayOf(0x50, 0x32, 0x50, 0x4D) // "P2PM"
 +
 +        private const val DEDUP_RING_SIZE = 64
@@ -168,9 +180,12 @@ index 0000000..4c83fcb
 +
 +    private var connectivityManager: ConnectivityManager? = null
 +    private var networkCallback: ConnectivityManager.NetworkCallback? = null
-+    private val lastNetworkSwapMs = AtomicLong(0L)
++    private val swapLock = Any()
++    @Volatile private var pendingSwapTask: ScheduledFuture<*>? = null
 +    @Volatile private var lastActiveNetworkHandle: Long = -1L
 +    @Volatile private var lastTransportMask: Int = 0
++
++    @Volatile var onPeerHangupRequested: ((String) -> Unit)? = null
 +
 +    fun getLocalRtpPort(): Int = localRtpPort
 +
@@ -254,8 +269,8 @@ index 0000000..4c83fcb
 +                val session = activeSession
 +                if (session != null && session.callId == call.callLog.callId) {
 +                    Log.i("$TAG Closing mux session for call [${session.callId}] state [$state]")
-+                    session.close()
 +                    activeSession = null
++                    session.sendHangupAndClose()
 +                }
 +            }
 +            else -> {}
@@ -411,7 +426,7 @@ index 0000000..4c83fcb
 +                    val changed = lastActiveNetworkHandle != -1L && lastActiveNetworkHandle != handle
 +                    lastActiveNetworkHandle = handle
 +                    if (changed) {
-+                        handleNetworkChange("onAvailable")
++                        scheduleNetworkSwap("onAvailable", 80L)
 +                    }
 +                }
 +
@@ -419,7 +434,7 @@ index 0000000..4c83fcb
 +                    if (lastActiveNetworkHandle == network.networkHandle) {
 +                        lastActiveNetworkHandle = -1L
 +                        lastTransportMask = 0
-+                        handleNetworkChange("onLost")
++                        scheduleNetworkSwap("onLost", 350L)
 +                    }
 +                }
 +
@@ -437,7 +452,7 @@ index 0000000..4c83fcb
 +                    lastActiveNetworkHandle = handle
 +                    lastTransportMask = mask
 +                    if (changed) {
-+                        handleNetworkChange("transportChanged")
++                        scheduleNetworkSwap("transportChanged", 80L)
 +                    }
 +                }
 +            }
@@ -460,19 +475,16 @@ index 0000000..4c83fcb
 +        networkCallback = null
 +    }
 +
-+    private fun handleNetworkChange(reason: String) {
-+        val session = activeSession ?: return
-+        val now = SystemClock.elapsedRealtime()
-+        val prev = lastNetworkSwapMs.get()
-+        if (now - prev < 400L) return
-+        if (!lastNetworkSwapMs.compareAndSet(prev, now)) return
-+
-+        scheduler.schedule({
-+            if (activeSession === session) {
-+                Log.i("$TAG Network event [$reason], rotating sockets and re-locking relay")
-+                session.onNetworkChanged()
-+            }
-+        }, 200L, TimeUnit.MILLISECONDS)
++    private fun scheduleNetworkSwap(reason: String, delayMs: Long) {
++        if (activeSession == null) return
++        synchronized(swapLock) {
++            pendingSwapTask?.cancel(false)
++            pendingSwapTask = scheduler.schedule({
++                val session = activeSession ?: return@schedule
++                Log.i("$TAG Network event [$reason], rotating sockets and re-probing")
++                session.onNetworkChanged(reason)
++            }, delayMs, TimeUnit.MILLISECONDS)
++        }
 +    }
 +
 +    private inner class ActiveMuxSession(
@@ -482,6 +494,8 @@ index 0000000..4c83fcb
 +        val token: ByteArray
 +    ) {
 +        private val closed = AtomicBoolean(false)
++        private val remoteHangupReceived = AtomicBoolean(false)
++        private val hangupSent = AtomicBoolean(false)
 +        private val seqGen = AtomicInteger(1)
 +
 +        @Volatile private var extRtpSocket: DatagramSocket? = null
@@ -532,7 +546,37 @@ index 0000000..4c83fcb
 +            extRtcpSocket = null
 +        }
 +
-+        fun onNetworkChanged() {
++        fun sendHangupAndClose() {
++            if (closed.get()) return
++            if (!remoteHangupReceived.get() && hangupSent.compareAndSet(false, true)) {
++                val pkt = buildP2pmPacket(
++                    type = P2PM_TYPE_HANGUP,
++                    lanAddr = null,
++                    lanPort = 0,
++                    pubAddr = null,
++                    pubPort = 0
++                )
++                for (i in 0 until 5) {
++                    scheduler.schedule({
++                        val sock = extRtpSocket
++                        if (sock != null && !sock.isClosed) {
++                            directRtpAddr?.let { sendQuietly(sock, pkt, pkt.size, it) }
++                            sendQuietly(sock, pkt, pkt.size, relayRtpAddr)
++                            synchronized(peerCandidates) {
++                                for (cand in peerCandidates) {
++                                    sendQuietly(sock, pkt, pkt.size, cand)
++                                }
++                            }
++                        }
++                    }, i * 20L, TimeUnit.MILLISECONDS)
++                }
++                scheduler.schedule({ close() }, 140L, TimeUnit.MILLISECONDS)
++            } else {
++                close()
++            }
++        }
++
++        fun onNetworkChanged(reason: String) {
 +            if (closed.get()) return
 +            useDirect = false
 +            directRtpAddr = null
@@ -540,6 +584,16 @@ index 0000000..4c83fcb
 +            weakBoostUntilMs = SystemClock.elapsedRealtime() + WEAK_NET_BOOST_DURATION_MS
 +            rotateExternalSockets(drainOld = true)
 +            sendHelloBurst(count = 5)
++            sendDirectProbeBurst(count = 5)
++            val alt = peerAltRelayAddr
++            if (alt != null) {
++                scheduler.schedule({
++                    if (!closed.get()) sendP2pm(P2PM_TYPE_REFLECT_REQ, alt)
++                }, 0L, TimeUnit.MILLISECONDS)
++                scheduler.schedule({
++                    if (!closed.get()) sendP2pm(P2PM_TYPE_REFLECT_REQ, alt)
++                }, 150L, TimeUnit.MILLISECONDS)
++            }
 +        }
 +
 +        private fun rotateExternalSockets(drainOld: Boolean) {
@@ -690,7 +744,21 @@ index 0000000..4c83fcb
 +                    if (!closed.get()) {
 +                        sendHelloToRelay()
 +                    }
-+                }, (i * 100L), TimeUnit.MILLISECONDS)
++                }, (i * 80L), TimeUnit.MILLISECONDS)
++            }
++        }
++
++        private fun sendDirectProbeBurst(count: Int) {
++            for (i in 0 until count) {
++                scheduler.schedule({
++                    if (!closed.get()) {
++                        synchronized(peerCandidates) {
++                            for (cand in peerCandidates) {
++                                sendP2pm(P2PM_TYPE_DIRECT_PING, cand)
++                            }
++                        }
++                    }
++                }, (i * 80L), TimeUnit.MILLISECONDS)
 +            }
 +        }
 +
@@ -802,6 +870,20 @@ index 0000000..4c83fcb
 +                        pubPort = 0
 +                    )
 +                    sendQuietly(sock, pong, pong.size, sender)
++                    if (!useDirect || directRtpAddr != sender) {
++                        directRtpAddr = sender
++                        useDirect = true
++                        lastDirectRecvMs = now
++                        lastDirectPongMs = now
++                        dualSendUntilMs = now + DUAL_SWITCH_OVERLAP_MS
++                        Log.i("$TAG Peer roamed -> switched direct P2P [$sender] on DIRECT_PING")
++                    }
++                }
++                P2PM_TYPE_HANGUP -> {
++                    if (remoteHangupReceived.compareAndSet(false, true)) {
++                        Log.i("$TAG Received authenticated P2P HANGUP for call [$callId], terminating local call")
++                        onPeerHangupRequested?.invoke(callId)
++                    }
 +                }
 +                P2PM_TYPE_DIRECT_PONG -> {
 +                    val sender = InetSocketAddress(srcAddr, srcPort)
