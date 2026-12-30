@@ -1,0 +1,1664 @@
+diff --git a/app/src/main/java/org/linphone/core/CoreContext.kt b/app/src/main/java/org/linphone/core/CoreContext.kt
+index 1f5f900..1383cbb 100644
+--- a/app/src/main/java/org/linphone/core/CoreContext.kt
++++ b/app/src/main/java/org/linphone/core/CoreContext.kt
+@@ -52,6 +52,7 @@ import org.linphone.LinphoneApplication.Companion.coreContext
+ import org.linphone.LinphoneApplication.Companion.corePreferences
+ import org.linphone.compatibility.Compatibility
+ import org.linphone.contacts.ContactsManager
++import org.linphone.core.customdns.CustomDnsProxyManager
+ import org.linphone.core.p2pmux.DirectP2PMuxManager
+ import org.linphone.core.tools.Log
+ import org.linphone.notifications.NotificationsManager
+@@ -90,6 +91,8 @@ class CoreContext
+ 
+     val directP2PMuxManager = DirectP2PMuxManager(context)
+ 
++    val customDnsProxyManager = CustomDnsProxyManager(context)
++
+     @get:AnyThread
+     val sdkVersion: String by lazy {
+         val sdkVersion = context.getString(R.string.linphone_sdk_version)
+@@ -737,6 +740,7 @@ class CoreContext
+         }
+ 
+         computeUserAgent()
++        customDnsProxyManager.start(core)
+         Log.i("$TAG Core has been configured with user-agent [${core.userAgent}], starting it")
+         core.start()
+     }
+@@ -845,6 +849,7 @@ class CoreContext
+             }
+         }
+         directP2PMuxManager.start(core)
++        customDnsProxyManager.start(core)
+         notificationsManager.onCoreStarted(core, oldVersion < 600000) // Re-create channels when migrating from a non 6.0 version
+         Log.i("$TAG Started contacts, telecom & notifications managers")
+ 
+@@ -875,6 +880,7 @@ class CoreContext
+         nativeDialerTelecomManager.onCoreStopped(core)
+         overlayRecordController.onCoreStopped()
+         directP2PMuxManager.stop()
++        customDnsProxyManager.stop()
+         telecomManager.onCoreStopped(core)
+         notificationsManager.onCoreStopped(core)
+     }
+diff --git a/app/src/main/java/org/linphone/core/customdns/CustomDnsConfig.kt b/app/src/main/java/org/linphone/core/customdns/CustomDnsConfig.kt
+new file mode 100644
+index 0000000..9ab6521
+--- /dev/null
++++ b/app/src/main/java/org/linphone/core/customdns/CustomDnsConfig.kt
+@@ -0,0 +1,342 @@
++package org.linphone.core.customdns
++
++import android.content.Context
++
++enum class DnsProtocol(val key: String, val defaultPort: Int) {
++    SYSTEM("system", 0),
++    UDP("udp", 53),
++    TCP("tcp", 53),
++    DOT("dot", 853),
++    DOH("doh", 443);
++
++    companion object {
++        fun fromKey(key: String?): DnsProtocol =
++            entries.firstOrNull { it.key.equals(key, ignoreCase = true) } ?: SYSTEM
++    }
++}
++
++enum class DnsProvider(val key: String) {
++    CUSTOM("custom"),
++    ALIDNS("alidns"),
++    DNSPOD("dnspod"),
++    MOZILLA_CF("mozilla_cf"),
++    CLOUDFLARE("cloudflare"),
++    GOOGLE("google"),
++    QUAD9("quad9");
++
++    companion object {
++        fun fromKey(key: String?): DnsProvider =
++            entries.firstOrNull { it.key.equals(key, ignoreCase = true) } ?: CUSTOM
++    }
++}
++
++data class DnsEndpoint(
++    val protocol: DnsProtocol,
++    val host: String,
++    val port: Int,
++    val dohPath: String = DEFAULT_DOH_PATH
++) {
++    fun id(): String = when (protocol) {
++        DnsProtocol.DOH -> "${protocol.key}://${formatHostForUri(host)}:$port$dohPath"
++        else -> "${protocol.key}://${formatHostForUri(host)}:$port"
++    }
++
++    fun displayText(): String = when (protocol) {
++        DnsProtocol.DOH -> {
++            val portPart = if (port == protocol.defaultPort) "" else ":$port"
++            "https://${formatHostForUri(host)}$portPart$dohPath"
++        }
++        DnsProtocol.DOT -> {
++            val portPart = if (port == protocol.defaultPort) "" else ":$port"
++            "${formatHostForUri(host)}$portPart"
++        }
++        else -> {
++            val portPart = if (port == protocol.defaultPort) "" else ":$port"
++            "${formatHostForUri(host)}$portPart"
++        }
++    }
++
++    fun isIpLiteral(): Boolean {
++        val h = host.trim()
++        if (h.isEmpty()) return false
++        if (h.contains(':')) return true // IPv6 literal
++        val parts = h.split('.')
++        return parts.size == 4 && parts.all { p ->
++            val n = p.toIntOrNull()
++            n != null && n in 0..255
++        }
++    }
++
++    companion object {
++        const val DEFAULT_DOH_PATH = "/dns-query"
++
++        fun formatHostForUri(host: String): String =
++            if (host.contains(':') && !host.startsWith("[")) "[$host]" else host
++    }
++}
++
++data class CustomDnsSettings(
++    val protocol: DnsProtocol = DnsProtocol.SYSTEM,
++    val provider: DnsProvider = DnsProvider.CUSTOM,
++    val customAddresses: String = "",
++    val autoFallbackEnabled: Boolean = true,
++    val preferDomesticFallback: Boolean = true
++) {
++    fun resolvedPrimaryEndpoints(): List<DnsEndpoint> {
++        if (protocol == DnsProtocol.SYSTEM) return emptyList()
++        return if (provider == DnsProvider.CUSTOM) {
++            CustomDnsPresets.parseEndpoints(customAddresses, protocol)
++        } else {
++            CustomDnsPresets.defaultEndpoints(provider, protocol)
++        }
++    }
++}
++
++object CustomDnsPresets {
++    fun defaultAddressesText(provider: DnsProvider, protocol: DnsProtocol): String {
++        val eps = defaultEndpoints(provider, protocol)
++        return eps.joinToString("\n") { it.displayText() }
++    }
++
++    fun defaultEndpoints(provider: DnsProvider, protocol: DnsProtocol): List<DnsEndpoint> {
++        if (protocol == DnsProtocol.SYSTEM || provider == DnsProvider.CUSTOM) return emptyList()
++        return when (provider) {
++            DnsProvider.ALIDNS -> when (protocol) {
++                DnsProtocol.UDP, DnsProtocol.TCP -> listOf(
++                    DnsEndpoint(protocol, "223.5.5.5", 53),
++                    DnsEndpoint(protocol, "223.6.6.6", 53),
++                    DnsEndpoint(protocol, "2400:3200::1", 53)
++                )
++                DnsProtocol.DOT -> listOf(
++                    DnsEndpoint(protocol, "223.5.5.5", 853),
++                    DnsEndpoint(protocol, "223.6.6.6", 853),
++                    DnsEndpoint(protocol, "dns.alidns.com", 853)
++                )
++                DnsProtocol.DOH -> listOf(
++                    DnsEndpoint(protocol, "223.5.5.5", 443, "/dns-query"),
++                    DnsEndpoint(protocol, "223.6.6.6", 443, "/dns-query"),
++                    DnsEndpoint(protocol, "dns.alidns.com", 443, "/dns-query")
++                )
++                DnsProtocol.SYSTEM -> emptyList()
++            }
++            DnsProvider.DNSPOD -> when (protocol) {
++                DnsProtocol.UDP, DnsProtocol.TCP -> listOf(
++                    DnsEndpoint(protocol, "119.29.29.29", 53),
++                    DnsEndpoint(protocol, "2402:4e00::", 53)
++                )
++                DnsProtocol.DOT -> listOf(
++                    DnsEndpoint(protocol, "1.12.12.12", 853),
++                    DnsEndpoint(protocol, "dot.pub", 853)
++                )
++                DnsProtocol.DOH -> listOf(
++                    DnsEndpoint(protocol, "1.12.12.12", 443, "/dns-query"),
++                    DnsEndpoint(protocol, "doh.pub", 443, "/dns-query")
++                )
++                DnsProtocol.SYSTEM -> emptyList()
++            }
++            DnsProvider.MOZILLA_CF -> when (protocol) {
++                DnsProtocol.DOH -> listOf(
++                    DnsEndpoint(protocol, "mozilla.cloudflare-dns.com", 443, "/dns-query")
++                )
++                DnsProtocol.DOT -> listOf(
++                    DnsEndpoint(protocol, "1.1.1.1", 853),
++                    DnsEndpoint(protocol, "1.0.0.1", 853)
++                )
++                DnsProtocol.UDP, DnsProtocol.TCP -> listOf(
++                    DnsEndpoint(protocol, "1.1.1.1", 53),
++                    DnsEndpoint(protocol, "1.0.0.1", 53)
++                )
++                DnsProtocol.SYSTEM -> emptyList()
++            }
++            DnsProvider.CLOUDFLARE -> when (protocol) {
++                DnsProtocol.UDP, DnsProtocol.TCP -> listOf(
++                    DnsEndpoint(protocol, "1.1.1.1", 53),
++                    DnsEndpoint(protocol, "1.0.0.1", 53),
++                    DnsEndpoint(protocol, "2606:4700:4700::1111", 53)
++                )
++                DnsProtocol.DOT -> listOf(
++                    DnsEndpoint(protocol, "1.1.1.1", 853),
++                    DnsEndpoint(protocol, "1.0.0.1", 853)
++                )
++                DnsProtocol.DOH -> listOf(
++                    DnsEndpoint(protocol, "1.1.1.1", 443, "/dns-query"),
++                    DnsEndpoint(protocol, "cloudflare-dns.com", 443, "/dns-query")
++                )
++                DnsProtocol.SYSTEM -> emptyList()
++            }
++            DnsProvider.GOOGLE -> when (protocol) {
++                DnsProtocol.UDP, DnsProtocol.TCP -> listOf(
++                    DnsEndpoint(protocol, "8.8.8.8", 53),
++                    DnsEndpoint(protocol, "8.8.4.4", 53),
++                    DnsEndpoint(protocol, "2001:4860:4860::8888", 53)
++                )
++                DnsProtocol.DOT -> listOf(
++                    DnsEndpoint(protocol, "8.8.8.8", 853),
++                    DnsEndpoint(protocol, "dns.google", 853)
++                )
++                DnsProtocol.DOH -> listOf(
++                    DnsEndpoint(protocol, "8.8.8.8", 443, "/dns-query"),
++                    DnsEndpoint(protocol, "dns.google", 443, "/dns-query")
++                )
++                DnsProtocol.SYSTEM -> emptyList()
++            }
++            DnsProvider.QUAD9 -> when (protocol) {
++                DnsProtocol.UDP, DnsProtocol.TCP -> listOf(
++                    DnsEndpoint(protocol, "9.9.9.9", 53),
++                    DnsEndpoint(protocol, "149.112.112.112", 53),
++                    DnsEndpoint(protocol, "2620:fe::fe", 53)
++                )
++                DnsProtocol.DOT -> listOf(
++                    DnsEndpoint(protocol, "9.9.9.9", 853),
++                    DnsEndpoint(protocol, "dns.quad9.net", 853)
++                )
++                DnsProtocol.DOH -> listOf(
++                    DnsEndpoint(protocol, "9.9.9.9", 443, "/dns-query"),
++                    DnsEndpoint(protocol, "dns.quad9.net", 443, "/dns-query")
++                )
++                DnsProtocol.SYSTEM -> emptyList()
++            }
++            DnsProvider.CUSTOM -> emptyList()
++        }
++    }
++
++    fun domesticFallbackEndpoints(): List<DnsEndpoint> = listOf(
++        DnsEndpoint(DnsProtocol.DOH, "223.5.5.5", 443, "/dns-query"),
++        DnsEndpoint(DnsProtocol.DOH, "1.12.12.12", 443, "/dns-query"),
++        DnsEndpoint(DnsProtocol.DOT, "223.5.5.5", 853),
++        DnsEndpoint(DnsProtocol.DOH, "mozilla.cloudflare-dns.com", 443, "/dns-query"),
++        DnsEndpoint(DnsProtocol.TCP, "223.5.5.5", 53),
++        DnsEndpoint(DnsProtocol.DOH, "dns.quad9.net", 443, "/dns-query"),
++        DnsEndpoint(DnsProtocol.DOH, "1.1.1.1", 443, "/dns-query"),
++        DnsEndpoint(DnsProtocol.DOH, "dns.google", 443, "/dns-query")
++    )
++
++    fun overseasFallbackEndpoints(): List<DnsEndpoint> = listOf(
++        DnsEndpoint(DnsProtocol.DOH, "mozilla.cloudflare-dns.com", 443, "/dns-query"),
++        DnsEndpoint(DnsProtocol.DOH, "dns.quad9.net", 443, "/dns-query"),
++        DnsEndpoint(DnsProtocol.DOH, "1.1.1.1", 443, "/dns-query"),
++        DnsEndpoint(DnsProtocol.DOT, "1.1.1.1", 853),
++        DnsEndpoint(DnsProtocol.DOH, "dns.google", 443, "/dns-query"),
++        DnsEndpoint(DnsProtocol.DOT, "8.8.8.8", 853),
++        DnsEndpoint(DnsProtocol.DOT, "9.9.9.9", 853)
++    )
++
++    fun parseEndpoints(raw: String, protocol: DnsProtocol): List<DnsEndpoint> {
++        if (protocol == DnsProtocol.SYSTEM) return emptyList()
++        val tokens = raw.split(',', ';', '\n', '\r', ' ', '\t')
++            .map { it.trim() }
++            .filter { it.isNotEmpty() }
++        val result = ArrayList<DnsEndpoint>(tokens.size)
++        val seen = HashSet<String>()
++        for (token in tokens) {
++            val parsed = parseSingleEndpoint(token, protocol) ?: continue
++            if (seen.add(parsed.id())) {
++                result.add(parsed)
++            }
++        }
++        return result
++    }
++
++    private fun parseSingleEndpoint(input: String, defaultProtocol: DnsProtocol): DnsEndpoint? {
++        var s = input.trim()
++        if (s.isEmpty()) return null
++
++        for (prefix in listOf("https://", "http://", "tls://", "dot://", "tcp://", "udp://")) {
++            if (s.startsWith(prefix, ignoreCase = true)) {
++                s = s.substring(prefix.length)
++                break
++            }
++        }
++
++        var path = DnsEndpoint.DEFAULT_DOH_PATH
++        if (defaultProtocol == DnsProtocol.DOH) {
++            val slashIdx = s.indexOf('/')
++            if (slashIdx >= 0) {
++                val rawPath = s.substring(slashIdx)
++                path = if (rawPath.startsWith("/")) rawPath else "/$rawPath"
++                s = s.substring(0, slashIdx)
++            }
++        } else {
++            val slashIdx = s.indexOf('/')
++            if (slashIdx >= 0) {
++                s = s.substring(0, slashIdx)
++            }
++        }
++
++        s = s.trim()
++        if (s.isEmpty()) return null
++
++        val host: String
++        var port = defaultProtocol.defaultPort
++
++        if (s.startsWith("[")) {
++            val closeIdx = s.indexOf(']')
++            if (closeIdx <= 1) return null
++            host = s.substring(1, closeIdx).trim()
++            val rest = s.substring(closeIdx + 1).trim()
++            if (rest.startsWith(":")) {
++                val p = rest.substring(1).toIntOrNull() ?: return null
++                if (p !in 1..65535) return null
++                port = p
++            } else if (rest.isNotEmpty()) {
++                return null
++            }
++        } else {
++            val firstColon = s.indexOf(':')
++            val lastColon = s.lastIndexOf(':')
++            if (firstColon >= 0 && firstColon == lastColon) {
++                host = s.substring(0, firstColon).trim()
++                val portStr = s.substring(firstColon + 1).trim()
++                if (portStr.isNotEmpty()) {
++                    val p = portStr.toIntOrNull() ?: return null
++                    if (p !in 1..65535) return null
++                    port = p
++                }
++            } else {
++                // Either no colon (hostname / IPv4) or multiple colons (bare IPv6)
++                host = s
++            }
++        }
++
++        if (host.isEmpty()) return null
++        return DnsEndpoint(defaultProtocol, host, port, if (defaultProtocol == DnsProtocol.DOH) path else "")
++    }
++}
++
++class CustomDnsPrefs(context: Context) {
++    private val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
++
++    fun load(): CustomDnsSettings {
++        val protocol = DnsProtocol.fromKey(prefs.getString(KEY_PROTOCOL, DnsProtocol.SYSTEM.key))
++        val provider = DnsProvider.fromKey(prefs.getString(KEY_PROVIDER, DnsProvider.CUSTOM.key))
++        val customAddresses = prefs.getString(KEY_CUSTOM_ADDRESSES, "") ?: ""
++        val autoFallback = prefs.getBoolean(KEY_AUTO_FALLBACK, true)
++        val preferDomestic = prefs.getBoolean(KEY_PREFER_DOMESTIC_FALLBACK, true)
++        return CustomDnsSettings(
++            protocol = protocol,
++            provider = provider,
++            customAddresses = customAddresses,
++            autoFallbackEnabled = autoFallback,
++            preferDomesticFallback = preferDomestic
++        )
++    }
++
++    fun save(settings: CustomDnsSettings) {
++        prefs.edit()
++            .putString(KEY_PROTOCOL, settings.protocol.key)
++            .putString(KEY_PROVIDER, settings.provider.key)
++            .putString(KEY_CUSTOM_ADDRESSES, settings.customAddresses)
++            .putBoolean(KEY_AUTO_FALLBACK, settings.autoFallbackEnabled)
++            .putBoolean(KEY_PREFER_DOMESTIC_FALLBACK, settings.preferDomesticFallback)
++            .apply()
++    }
++
++    companion object {
++        private const val PREFS_NAME = "custom_dns_prefs"
++        private const val KEY_PROTOCOL = "protocol"
++        private const val KEY_PROVIDER = "provider"
++        private const val KEY_CUSTOM_ADDRESSES = "custom_addresses"
++        private const val KEY_AUTO_FALLBACK = "auto_fallback_enabled"
++        private const val KEY_PREFER_DOMESTIC_FALLBACK = "prefer_domestic_fallback"
++    }
++}
+diff --git a/app/src/main/java/org/linphone/core/customdns/CustomDnsProxyManager.kt b/app/src/main/java/org/linphone/core/customdns/CustomDnsProxyManager.kt
+new file mode 100644
+index 0000000..91793e3
+--- /dev/null
++++ b/app/src/main/java/org/linphone/core/customdns/CustomDnsProxyManager.kt
+@@ -0,0 +1,742 @@
++package org.linphone.core.customdns
++
++import android.content.Context
++import android.net.ConnectivityManager
++import android.net.Network
++import android.os.SystemClock
++import org.linphone.core.Core
++import org.linphone.core.tools.Log
++import java.io.ByteArrayOutputStream
++import java.io.DataInputStream
++import java.io.DataOutputStream
++import java.net.DatagramPacket
++import java.net.DatagramSocket
++import java.net.InetAddress
++import java.net.InetSocketAddress
++import java.net.Socket
++import java.net.URL
++import java.nio.ByteBuffer
++import java.util.concurrent.ConcurrentHashMap
++import java.util.concurrent.CountDownLatch
++import java.util.concurrent.ExecutorService
++import java.util.concurrent.Executors
++import java.util.concurrent.TimeUnit
++import java.util.concurrent.atomic.AtomicBoolean
++import java.util.concurrent.atomic.AtomicReference
++import javax.net.ssl.HttpsURLConnection
++import javax.net.ssl.SSLSocket
++import javax.net.ssl.SSLSocketFactory
++
++class CustomDnsProxyManager(private val context: Context) {
++    companion object {
++        private const val TAG = "[CustomDNS]"
++        private const val PROXY_PORT_START = 49300
++        private const val PROXY_PORT_END = 49340
++
++        private const val PRIMARY_TIMEOUT_MS = 1500
++        private const val FALLBACK_TIMEOUT_MS = 1800
++        private const val HEDGE_DELAY_MS = 650L
++        private const val MAX_UDP_SIZE = 4096
++
++        private const val CIRCUIT_FAIL_THRESHOLD = 2
++        private const val CIRCUIT_COOLDOWN_MS = 60_000L
++
++        private const val RCODE_NOERROR = 0
++        private const val RCODE_SERVFAIL = 2
++        private const val RCODE_NXDOMAIN = 3
++        private const val RCODE_NOTIMP = 4
++        private const val RCODE_REFUSED = 5
++
++        private const val TYPE_A = 1
++        private const val TYPE_CNAME = 5
++        private const val TYPE_AAAA = 28
++        private const val TYPE_SRV = 33
++    }
++
++    private data class EndpointHealth(
++        var consecutiveFailures: Int = 0,
++        var cooldownUntilMs: Long = 0L
++    )
++
++    private data class QueryResult(
++        val response: ByteArray,
++        val endpoint: DnsEndpoint,
++        val usedFallback: Boolean,
++        val elapsedMs: Long
++    )
++
++    val prefs = CustomDnsPrefs(context)
++
++    @Volatile
++    private var settings: CustomDnsSettings = CustomDnsSettings()
++
++    @Volatile
++    private var listenPort: Int = -1
++
++    private val running = AtomicBoolean(false)
++    private var serverSocket: DatagramSocket? = null
++    private var serverThread: Thread? = null
++    private var workers: ExecutorService? = null
++    private val healthMap = ConcurrentHashMap<String, EndpointHealth>()
++
++    private var connectivityManager: ConnectivityManager? = null
++    private var networkCallbackRegistered = false
++    private val networkCallback = object : ConnectivityManager.NetworkCallback() {
++        override fun onAvailable(network: Network) {
++            resetHealth("network_available")
++        }
++
++        override fun onLost(network: Network) {
++            resetHealth("network_lost")
++        }
++    }
++
++    fun getCurrentSettings(): CustomDnsSettings = prefs.load()
++
++    fun getActiveListenAddress(): String? {
++        val port = listenPort
++        return if (running.get() && port > 0 && settings.protocol != DnsProtocol.SYSTEM) {
++            "[127.0.0.1]:$port"
++        } else {
++            null
++        }
++    }
++
++    @Synchronized
++    fun start(core: Core) {
++        settings = prefs.load()
++        registerNetworkCallback()
++        if (settings.protocol == DnsProtocol.SYSTEM) {
++            stopProxyLocked()
++            applyToCore(core)
++            return
++        }
++        if (!running.get()) {
++            startProxyLocked()
++        }
++        applyToCore(core)
++    }
++
++    @Synchronized
++    fun reloadAndApply(core: Core?) {
++        settings = prefs.load()
++        resetHealth("config_reload")
++        if (settings.protocol == DnsProtocol.SYSTEM) {
++            stopProxyLocked()
++        } else {
++            ensureWorkersLocked()
++            if (!running.get()) {
++                startProxyLocked()
++            }
++        }
++        if (core != null) {
++            applyToCore(core)
++            try {
++                core.refreshRegisters()
++            } catch (e: Exception) {
++                Log.w("$TAG Failed to refresh registers after DNS reload: $e")
++            }
++        }
++    }
++
++    @Synchronized
++    fun stop() {
++        unregisterNetworkCallback()
++        stopProxyLocked()
++        workers?.shutdownNow()
++        workers = null
++    }
++
++    private fun applyToCore(core: Core) {
++        val current = settings
++        val port = listenPort
++        if (current.protocol == DnsProtocol.SYSTEM || port <= 0) {
++            try {
++                core.setDnsServersApp(null)
++                Log.i("$TAG Using system default DNS servers")
++            } catch (e: Exception) {
++                Log.e("$TAG Failed to reset dnsServersApp: $e")
++            }
++        } else {
++            val addr = "[127.0.0.1]:$port"
++            try {
++                core.setDnsServersApp(arrayOf(addr))
++                Log.i(
++                    "$TAG Applied custom DNS proxy [$addr] protocol=[${current.protocol.key}] provider=[${current.provider.key}] fallback=[${current.autoFallbackEnabled}] preferDomestic=[${current.preferDomesticFallback}]"
++                )
++            } catch (e: Exception) {
++                Log.e("$TAG Failed to set dnsServersApp to [$addr]: $e")
++            }
++        }
++    }
++
++    private fun ensureWorkersLocked() {
++        val existing = workers
++        if (existing == null || existing.isShutdown || existing.isTerminated) {
++            workers = Executors.newFixedThreadPool(8) { r ->
++                Thread(r, "CustomDnsWorker").apply { isDaemon = true }
++            }
++        }
++    }
++
++    private fun startProxyLocked() {
++        ensureWorkersLocked()
++        val socket = bindLoopbackSocket() ?: run {
++            Log.e("$TAG Failed to bind local loopback DNS socket")
++            return
++        }
++        serverSocket = socket
++        listenPort = socket.localPort
++        running.set(true)
++        serverThread = Thread({
++            val buf = ByteArray(MAX_UDP_SIZE)
++            Log.i("$TAG Local DNS proxy listening on [127.0.0.1]:${socket.localPort}")
++            while (running.get() && !socket.isClosed) {
++                try {
++                    val pkt = DatagramPacket(buf, buf.size)
++                    socket.receive(pkt)
++                    val query = buf.copyOf(pkt.length)
++                    val clientAddr = pkt.socketAddress
++                    val pool = workers
++                    if (pool != null && !pool.isShutdown) {
++                        pool.execute { handleClientQuery(socket, clientAddr, query) }
++                    }
++                } catch (e: Exception) {
++                    if (running.get() && !socket.isClosed) {
++                        Log.w("$TAG Loopback receive error: $e")
++                    }
++                }
++            }
++        }, "CustomDnsServer").apply {
++            isDaemon = true
++            start()
++        }
++    }
++
++    private fun stopProxyLocked() {
++        running.set(false)
++        listenPort = -1
++        try {
++            serverSocket?.close()
++        } catch (_: Exception) {
++        }
++        serverSocket = null
++        serverThread = null
++    }
++
++    private fun bindLoopbackSocket(): DatagramSocket? {
++        val loopback = InetAddress.getByName("127.0.0.1")
++        for (port in PROXY_PORT_START..PROXY_PORT_END) {
++            try {
++                return DatagramSocket(InetSocketAddress(loopback, port))
++            } catch (_: Exception) {
++            }
++        }
++        return try {
++            DatagramSocket(InetSocketAddress(loopback, 0))
++        } catch (_: Exception) {
++            null
++        }
++    }
++
++    private fun registerNetworkCallback() {
++        if (networkCallbackRegistered) return
++        try {
++            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
++            cm.registerDefaultNetworkCallback(networkCallback)
++            connectivityManager = cm
++            networkCallbackRegistered = true
++        } catch (e: Exception) {
++            Log.w("$TAG Could not register NetworkCallback: $e")
++        }
++    }
++
++    private fun unregisterNetworkCallback() {
++        if (!networkCallbackRegistered) return
++        try {
++            connectivityManager?.unregisterNetworkCallback(networkCallback)
++        } catch (_: Exception) {
++        }
++        networkCallbackRegistered = false
++    }
++
++    private fun resetHealth(reason: String) {
++        if (healthMap.isNotEmpty()) {
++            healthMap.clear()
++            Log.i("$TAG Reset upstream health circuit breakers ($reason)")
++        }
++    }
++
++    private fun isInCooldown(endpoint: DnsEndpoint): Boolean {
++        val h = healthMap[endpoint.id()] ?: return false
++        return h.cooldownUntilMs > SystemClock.elapsedRealtime()
++    }
++
++    private fun recordSuccess(endpoint: DnsEndpoint) {
++        healthMap.remove(endpoint.id())
++    }
++
++    private fun recordFailure(endpoint: DnsEndpoint, reason: String) {
++        val id = endpoint.id()
++        val now = SystemClock.elapsedRealtime()
++        val h = healthMap.getOrPut(id) { EndpointHealth() }
++        synchronized(h) {
++            h.consecutiveFailures += 1
++            if (h.consecutiveFailures >= CIRCUIT_FAIL_THRESHOLD) {
++                h.cooldownUntilMs = now + CIRCUIT_COOLDOWN_MS
++                h.consecutiveFailures = 0
++                Log.w("$TAG Upstream [$id] entered 60s cooldown ($reason)")
++            }
++        }
++    }
++
++    private fun handleClientQuery(
++        socket: DatagramSocket,
++        clientAddr: java.net.SocketAddress,
++        query: ByteArray
++    ) {
++        if (query.size < 12) return
++        val res = resolveWire(query, prefsSnapshot = settings)
++        val reply = if (res != null) {
++            // Preserve original query ID in case of any quirk
++            res.response.copyOf().also {
++                it[0] = query[0]
++                it[1] = query[1]
++            }
++        } else {
++            buildServFailResponse(query)
++        }
++        try {
++            socket.send(DatagramPacket(reply, reply.size, clientAddr))
++        } catch (e: Exception) {
++            Log.w("$TAG Failed to send DNS reply: $e")
++        }
++    }
++
++    private fun resolveWire(query: ByteArray, prefsSnapshot: CustomDnsSettings): QueryResult? {
++        val startMs = SystemClock.elapsedRealtime()
++        val primaries = prefsSnapshot.resolvedPrimaryEndpoints()
++        val healthyPrimaries = primaries.filterNot { isInCooldown(it) }
++
++        if (healthyPrimaries.isNotEmpty()) {
++            val primaryRes = tryRaceEndpoints(
++                query = query,
++                candidates = healthyPrimaries,
++                timeoutMs = PRIMARY_TIMEOUT_MS,
++                staggerMs = HEDGE_DELAY_MS,
++                usedFallback = false,
++                startMs = startMs
++            )
++            if (primaryRes != null) return primaryRes
++        }
++
++        if (prefsSnapshot.autoFallbackEnabled) {
++            val primaryIds = primaries.map { it.id() }.toHashSet()
++            val rawFallback = if (prefsSnapshot.preferDomesticFallback) {
++                CustomDnsPresets.domesticFallbackEndpoints()
++            } else {
++                CustomDnsPresets.overseasFallbackEndpoints()
++            }
++            val fallbackCandidates = rawFallback
++                .filterNot { primaryIds.contains(it.id()) }
++                .filterNot { isInCooldown(it) }
++
++            for (wave in fallbackCandidates.chunked(2)) {
++                val res = tryRaceEndpoints(
++                    query = query,
++                    candidates = wave,
++                    timeoutMs = FALLBACK_TIMEOUT_MS,
++                    staggerMs = 200L,
++                    usedFallback = true,
++                    startMs = startMs
++                )
++                if (res != null) {
++                    Log.w("$TAG Fallback upstream [${res.endpoint.id()}] answered in ${res.elapsedMs}ms")
++                    return res
++                }
++            }
++        }
++
++        // Last-chance retry on cooled-down primaries if everything else failed
++        val cooledPrimaries = primaries.filter { isInCooldown(it) }
++        if (cooledPrimaries.isNotEmpty()) {
++            return tryRaceEndpoints(
++                query = query,
++                candidates = cooledPrimaries.take(2),
++                timeoutMs = PRIMARY_TIMEOUT_MS,
++                staggerMs = 200L,
++                usedFallback = false,
++                startMs = startMs
++            )
++        }
++        return null
++    }
++
++    private fun tryRaceEndpoints(
++        query: ByteArray,
++        candidates: List<DnsEndpoint>,
++        timeoutMs: Int,
++        staggerMs: Long,
++        usedFallback: Boolean,
++        startMs: Long
++    ): QueryResult? {
++        if (candidates.isEmpty()) return null
++        if (candidates.size == 1) {
++            val ep = candidates[0]
++            val resp = querySingleEndpoint(ep, query, timeoutMs)
++            return if (resp != null) {
++                recordSuccess(ep)
++                QueryResult(resp, ep, usedFallback, SystemClock.elapsedRealtime() - startMs)
++            } else {
++                null
++            }
++        }
++
++        val winner = AtomicReference<QueryResult?>(null)
++        val latch = CountDownLatch(1)
++        val remaining = java.util.concurrent.atomic.AtomicInteger(candidates.size)
++        val pool = Executors.newFixedThreadPool(candidates.size) { r ->
++            Thread(r, "CustomDnsRace").apply { isDaemon = true }
++        }
++        try {
++            for ((idx, ep) in candidates.withIndex()) {
++                pool.execute {
++                    if (idx > 0 && staggerMs > 0) {
++                        val waitEnd = SystemClock.elapsedRealtime() + staggerMs * idx
++                        while (winner.get() == null && SystemClock.elapsedRealtime() < waitEnd) {
++                            try {
++                                Thread.sleep(25)
++                            } catch (_: InterruptedException) {
++                                return@execute
++                            }
++                        }
++                    }
++                    if (winner.get() != null) {
++                        if (remaining.decrementAndGet() == 0) latch.countDown()
++                        return@execute
++                    }
++                    val resp = querySingleEndpoint(ep, query, timeoutMs)
++                    if (resp != null) {
++                        recordSuccess(ep)
++                        val res = QueryResult(
++                            resp,
++                            ep,
++                            usedFallback,
++                            SystemClock.elapsedRealtime() - startMs
++                        )
++                        if (winner.compareAndSet(null, res)) {
++                            latch.countDown()
++                        }
++                    }
++                    if (remaining.decrementAndGet() == 0) {
++                        latch.countDown()
++                    }
++                }
++            }
++            latch.await(timeoutMs + staggerMs * candidates.size + 250L, TimeUnit.MILLISECONDS)
++        } catch (_: InterruptedException) {
++        } finally {
++            pool.shutdownNow()
++        }
++        return winner.get()
++    }
++
++    private fun querySingleEndpoint(
++        endpoint: DnsEndpoint,
++        query: ByteArray,
++        timeoutMs: Int
++    ): ByteArray? {
++        return try {
++            val resp = when (endpoint.protocol) {
++                DnsProtocol.UDP -> queryUdp(endpoint, query, timeoutMs)
++                DnsProtocol.TCP -> queryTcp(endpoint, query, timeoutMs)
++                DnsProtocol.DOT -> queryDot(endpoint, query, timeoutMs)
++                DnsProtocol.DOH -> queryDoh(endpoint, query, timeoutMs)
++                DnsProtocol.SYSTEM -> null
++            }
++            if (resp == null || resp.size < 12) {
++                recordFailure(endpoint, "empty_or_short_response")
++                return null
++            }
++            val rcode = resp[3].toInt() and 0x0F
++            // Strict failure definition: NOERROR (0, even empty) and NXDOMAIN (3) are valid!
++            if (rcode == RCODE_SERVFAIL || rcode == RCODE_REFUSED || rcode == RCODE_NOTIMP) {
++                recordFailure(endpoint, "rcode=$rcode")
++                return null
++            }
++            resp
++        } catch (e: Exception) {
++            recordFailure(endpoint, e.javaClass.simpleName + ":" + (e.message ?: ""))
++            null
++        }
++    }
++
++    private fun queryUdp(endpoint: DnsEndpoint, query: ByteArray, timeoutMs: Int): ByteArray? {
++        val addr = resolveUpstreamAddress(endpoint.host)
++        DatagramSocket().use { sock ->
++            sock.soTimeout = timeoutMs
++            sock.send(DatagramPacket(query, query.size, addr, endpoint.port))
++            val buf = ByteArray(MAX_UDP_SIZE)
++            val pkt = DatagramPacket(buf, buf.size)
++            sock.receive(pkt)
++            val resp = buf.copyOf(pkt.length)
++            // If truncated (TC bit = 0x02), retry same endpoint over TCP
++            if (resp.size >= 3 && (resp[2].toInt() and 0x02) != 0) {
++                return queryTcp(endpoint, query, timeoutMs)
++            }
++            return resp
++        }
++    }
++
++    private fun queryTcp(endpoint: DnsEndpoint, query: ByteArray, timeoutMs: Int): ByteArray? {
++        val addr = resolveUpstreamAddress(endpoint.host)
++        Socket().use { sock ->
++            sock.connect(InetSocketAddress(addr, endpoint.port), timeoutMs)
++            sock.soTimeout = timeoutMs
++            return exchangeFramedDns(sock, query)
++        }
++    }
++
++    private fun queryDot(endpoint: DnsEndpoint, query: ByteArray, timeoutMs: Int): ByteArray? {
++        val addr = resolveUpstreamAddress(endpoint.host)
++        val raw = Socket()
++        try {
++            raw.connect(InetSocketAddress(addr, endpoint.port), timeoutMs)
++            raw.soTimeout = timeoutMs
++            val factory = SSLSocketFactory.getDefault() as SSLSocketFactory
++            val ssl = factory.createSocket(raw, endpoint.host, endpoint.port, true) as SSLSocket
++            ssl.use {
++                it.soTimeout = timeoutMs
++                val params = it.sslParameters
++                params.endpointIdentificationAlgorithm = "HTTPS"
++                it.sslParameters = params
++                it.startHandshake()
++                return exchangeFramedDns(it, query)
++            }
++        } catch (e: Exception) {
++            try {
++                raw.close()
++            } catch (_: Exception) {
++            }
++            throw e
++        }
++    }
++
++    private fun exchangeFramedDns(socket: Socket, query: ByteArray): ByteArray? {
++        val out = DataOutputStream(socket.getOutputStream())
++        out.writeShort(query.size)
++        out.write(query)
++        out.flush()
++        val input = DataInputStream(socket.getInputStream())
++        val len = input.readUnsignedShort()
++        if (len < 12 || len > 65535) return null
++        val resp = ByteArray(len)
++        input.readFully(resp)
++        return resp
++    }
++
++    private fun queryDoh(endpoint: DnsEndpoint, query: ByteArray, timeoutMs: Int): ByteArray? {
++        val hostPart = DnsEndpoint.formatHostForUri(endpoint.host)
++        val portPart = if (endpoint.port == 443) "" else ":${endpoint.port}"
++        val url = URL("https://$hostPart$portPart${endpoint.dohPath}")
++        val conn = url.openConnection() as HttpsURLConnection
++        try {
++            conn.requestMethod = "POST"
++            conn.connectTimeout = timeoutMs
++            conn.readTimeout = timeoutMs
++            conn.useCaches = false
++            conn.doOutput = true
++            conn.setRequestProperty("Content-Type", "application/dns-message")
++            conn.setRequestProperty("Accept", "application/dns-message")
++            conn.setFixedLengthStreamingMode(query.size)
++            conn.outputStream.use { os ->
++                os.write(query)
++                os.flush()
++            }
++            val code = conn.responseCode
++            if (code != 200) {
++                throw IllegalStateException("HTTP $code")
++            }
++            return conn.inputStream.use { it.readBytes() }
++        } finally {
++            conn.disconnect()
++        }
++    }
++
++    private fun resolveUpstreamAddress(host: String): InetAddress = InetAddress.getByName(host)
++
++    private fun buildServFailResponse(query: ByteArray): ByteArray {
++        val resp = query.copyOf()
++        if (resp.size >= 4) {
++            resp[2] = ((resp[2].toInt() and 0x01) or 0x80).toByte() // QR=1, keep RD
++            resp[3] = (0x80 or RCODE_SERVFAIL).toByte() // RA=1, RCODE=2
++        }
++        return resp
++    }
++
++    fun runSelfTest(domain: String, testSettings: CustomDnsSettings): String {
++        val target = domain.trim().ifEmpty { "example.com" }
++        val lines = ArrayList<String>()
++        if (testSettings.protocol == DnsProtocol.SYSTEM) {
++            val t0 = SystemClock.elapsedRealtime()
++            val addrs = try {
++                InetAddress.getAllByName(target).mapNotNull { it.hostAddress }.joinToString(", ")
++            } catch (e: Exception) {
++                "ERROR: ${e.message}"
++            }
++            val dt = SystemClock.elapsedRealtime() - t0
++            lines.add("模式: 系统默认 DNS (${dt}ms)")
++            lines.add("$target → $addrs")
++            return lines.joinToString("\n")
++        }
++
++        val primaries = testSettings.resolvedPrimaryEndpoints()
++        if (primaries.isEmpty()) {
++            return "未配置有效 DNS 地址，请检查输入格式。"
++        }
++
++        val checks = listOf(
++            Triple("SRV", "_sips._tcp.$target", TYPE_SRV),
++            Triple("AAAA", target, TYPE_AAAA),
++            Triple("A", target, TYPE_A)
++        )
++        lines.add("测试域名: $target | ${testSettings.protocol.key.uppercase()} / ${testSettings.provider.key}")
++        for ((label, qname, qtype) in checks) {
++            val q = buildDnsQuery(qname, qtype)
++            val res = resolveWire(q, testSettings)
++            if (res == null) {
++                lines.add("[$label] 失败（所有上游均无有效响应）")
++            } else {
++                val rcode = res.response[3].toInt() and 0x0F
++                val answers = parseDnsAnswers(res.response)
++                val tag = if (res.usedFallback) "容灾:${res.endpoint.displayText()}" else res.endpoint.displayText()
++                val body = when {
++                    answers.isNotEmpty() -> answers.joinToString(", ")
++                    rcode == RCODE_NOERROR -> "(无记录 / NOERROR)"
++                    rcode == RCODE_NXDOMAIN -> "(域名不存在 / NXDOMAIN)"
++                    else -> "(RCODE=$rcode)"
++                }
++                lines.add("[$label] ${res.elapsedMs}ms [$tag] → $body")
++            }
++        }
++        return lines.joinToString("\n")
++    }
++
++    private fun buildDnsQuery(name: String, qtype: Int): ByteArray {
++        val out = ByteArrayOutputStream()
++        val dos = DataOutputStream(out)
++        val id = ((System.nanoTime() xor name.hashCode().toLong()) and 0xFFFFL).toInt()
++        dos.writeShort(id)
++        dos.writeShort(0x0100) // RD=1
++        dos.writeShort(1) // QDCOUNT
++        dos.writeShort(0) // ANCOUNT
++        dos.writeShort(0) // NSCOUNT
++        dos.writeShort(0) // ARCOUNT
++        for (label in name.trimEnd('.').split('.')) {
++            val bytes = label.toByteArray(Charsets.US_ASCII)
++            dos.writeByte(bytes.size)
++            dos.write(bytes)
++        }
++        dos.writeByte(0)
++        dos.writeShort(qtype)
++        dos.writeShort(1) // IN
++        dos.flush()
++        return out.toByteArray()
++    }
++
++    private fun parseDnsAnswers(msg: ByteArray): List<String> {
++        if (msg.size < 12) return emptyList()
++        val buf = ByteBuffer.wrap(msg)
++        buf.position(4)
++        val qdCount = buf.short.toInt() and 0xFFFF
++        val anCount = buf.short.toInt() and 0xFFFF
++        buf.position(12)
++
++        for (i in 0 until qdCount) {
++            skipDnsName(msg, buf)
++            if (buf.remaining() < 4) return emptyList()
++            buf.position(buf.position() + 4)
++        }
++
++        val results = ArrayList<String>()
++        for (i in 0 until anCount) {
++            if (buf.remaining() < 12) break
++            skipDnsName(msg, buf)
++            if (buf.remaining() < 10) break
++            val type = buf.short.toInt() and 0xFFFF
++            buf.short // class
++            buf.int // ttl
++            val rdLen = buf.short.toInt() and 0xFFFF
++            if (buf.remaining() < rdLen) break
++            val rdStart = buf.position()
++            when (type) {
++                TYPE_A -> if (rdLen == 4) {
++                    val bytes = ByteArray(4)
++                    buf.get(bytes)
++                    InetAddress.getByAddress(bytes).hostAddress?.let { results.add(it) }
++                }
++                TYPE_AAAA -> if (rdLen == 16) {
++                    val bytes = ByteArray(16)
++                    buf.get(bytes)
++                    InetAddress.getByAddress(bytes).hostAddress?.let { results.add(it) }
++                }
++                TYPE_SRV -> if (rdLen > 6) {
++                    val prio = buf.short.toInt() and 0xFFFF
++                    val weight = buf.short.toInt() and 0xFFFF
++                    val port = buf.short.toInt() and 0xFFFF
++                    val target = readDnsName(msg, buf.position()).first
++                    results.add("$prio $weight $port $target")
++                }
++                TYPE_CNAME -> {
++                    val cname = readDnsName(msg, rdStart).first
++                    results.add("CNAME $cname")
++                }
++            }
++            buf.position(rdStart + rdLen)
++        }
++        return results
++    }
++
++    private fun skipDnsName(msg: ByteArray, buf: ByteBuffer) {
++        while (buf.hasRemaining()) {
++            val len = buf.get().toInt() and 0xFF
++            if (len == 0) return
++            if ((len and 0xC0) == 0xC0) {
++                if (buf.hasRemaining()) buf.get()
++                return
++            }
++            if (buf.remaining() < len) return
++            buf.position(buf.position() + len)
++        }
++    }
++
++    private fun readDnsName(msg: ByteArray, startPos: Int): Pair<String, Int> {
++        val labels = ArrayList<String>()
++        var pos = startPos
++        var jumped = false
++        var endPos = startPos
++        var guard = 0
++        while (pos < msg.size && guard < 64) {
++            guard++
++            val len = msg[pos].toInt() and 0xFF
++            if (len == 0) {
++                if (!jumped) endPos = pos + 1
++                break
++            }
++            if ((len and 0xC0) == 0xC0) {
++                if (pos + 1 >= msg.size) break
++                val ptr = ((len and 0x3F) shl 8) or (msg[pos + 1].toInt() and 0xFF)
++                if (!jumped) endPos = pos + 2
++                pos = ptr
++                jumped = true
++                continue
++            }
++            pos++
++            if (pos + len > msg.size) break
++            labels.add(String(msg, pos, len, Charsets.US_ASCII))
++            pos += len
++            if (!jumped) endPos = pos
++        }
++        return labels.joinToString(".") to endPos
++    }
++}
+diff --git a/app/src/main/java/org/linphone/ui/main/settings/fragment/SettingsFragment.kt b/app/src/main/java/org/linphone/ui/main/settings/fragment/SettingsFragment.kt
+index 905ca4e..9900b23 100644
+--- a/app/src/main/java/org/linphone/ui/main/settings/fragment/SettingsFragment.kt
++++ b/app/src/main/java/org/linphone/ui/main/settings/fragment/SettingsFragment.kt
+@@ -38,6 +38,10 @@ import androidx.navigation.navGraphViewModels
+ import org.linphone.LinphoneApplication.Companion.coreContext
+ import org.linphone.R
+ import org.linphone.compatibility.Compatibility
++import org.linphone.core.customdns.CustomDnsPresets
++import org.linphone.core.customdns.CustomDnsSettings
++import org.linphone.core.customdns.DnsProtocol
++import org.linphone.core.customdns.DnsProvider
+ import org.linphone.core.tools.Log
+ import org.linphone.databinding.SettingsFragmentBinding
+ import org.linphone.ui.GenericActivity
+@@ -240,6 +244,8 @@ class SettingsFragment : GenericMainFragment() {
+             coreContext.overlayRecordController.openOverlayPermissionSettings(requireContext())
+         }
+ 
++        setupCustomDnsSettings()
++
+         binding.setAdvancedCallSettingsClickListener {
+             if (findNavController().currentDestination?.id == R.id.settingsFragment) {
+                 val action = SettingsFragmentDirections.actionSettingsFragmentToSettingsAdvancedCallFragment()
+@@ -484,4 +490,186 @@ class SettingsFragment : GenericMainFragment() {
+ 
+         dialog.show()
+     }
++
++    private fun setupCustomDnsSettings() {
++        val net = binding.networkSettings
++        val dnsManager = coreContext.customDnsProxyManager
++        val saved = dnsManager.getCurrentSettings()
++
++        val protocols = DnsProtocol.entries
++        val protocolLabels = listOf(
++            getString(R.string.settings_custom_dns_proto_system),
++            getString(R.string.settings_custom_dns_proto_udp),
++            getString(R.string.settings_custom_dns_proto_tcp),
++            getString(R.string.settings_custom_dns_proto_dot),
++            getString(R.string.settings_custom_dns_proto_doh)
++        )
++        val protocolAdapter = ArrayAdapter(
++            requireContext(),
++            R.layout.drop_down_item,
++            protocolLabels
++        )
++        protocolAdapter.setDropDownViewResource(R.layout.generic_dropdown_cell)
++        net.customDnsProtocolSpinner.adapter = protocolAdapter
++
++        val providers = DnsProvider.entries
++        val providerLabels = listOf(
++            getString(R.string.settings_custom_dns_provider_custom),
++            getString(R.string.settings_custom_dns_provider_alidns),
++            getString(R.string.settings_custom_dns_provider_dnspod),
++            getString(R.string.settings_custom_dns_provider_mozilla_cf),
++            getString(R.string.settings_custom_dns_provider_cloudflare),
++            getString(R.string.settings_custom_dns_provider_google),
++            getString(R.string.settings_custom_dns_provider_quad9)
++        )
++        val providerAdapter = ArrayAdapter(
++            requireContext(),
++            R.layout.drop_down_item,
++            providerLabels
++        )
++        providerAdapter.setDropDownViewResource(R.layout.generic_dropdown_cell)
++        net.customDnsProviderSpinner.adapter = providerAdapter
++
++        var selectedProtocol = saved.protocol
++        var selectedProvider = saved.provider
++        var cachedCustomAddresses = saved.customAddresses
++        var updatingText = false
++
++        val updateStatusText = {
++            val active = dnsManager.getActiveListenAddress()
++            net.customDnsTestResult.text = if (active != null) {
++                getString(R.string.settings_custom_dns_status_proxy, active)
++            } else {
++                getString(R.string.settings_custom_dns_status_system)
++            }
++        }
++
++        val syncVisibilityAndAddress = {
++            val isSystem = selectedProtocol == DnsProtocol.SYSTEM
++            val subVis = if (isSystem) View.GONE else View.VISIBLE
++            net.customDnsProviderLabel.visibility = subVis
++            net.customDnsProviderSpinner.visibility = subVis
++            net.customDnsProviderCaret.visibility = subVis
++            net.customDnsAddressesLabel.visibility = subVis
++            net.customDnsAddressesInput.visibility = subVis
++            net.customDnsFallbackTitle.visibility = subVis
++            net.customDnsFallbackSwitch.visibility = subVis
++            net.customDnsTestButton.visibility = subVis
++
++            val domVis = if (!isSystem && net.customDnsFallbackSwitch.isChecked) View.VISIBLE else View.GONE
++            net.customDnsDomesticFallbackTitle.visibility = domVis
++            net.customDnsDomesticFallbackSwitch.visibility = domVis
++
++            if (!isSystem) {
++                updatingText = true
++                if (selectedProvider == DnsProvider.CUSTOM) {
++                    net.customDnsAddressesInput.isEnabled = true
++                    net.customDnsAddressesInput.setText(cachedCustomAddresses)
++                } else {
++                    net.customDnsAddressesInput.isEnabled = false
++                    net.customDnsAddressesInput.setText(
++                        CustomDnsPresets.defaultAddressesText(selectedProvider, selectedProtocol)
++                    )
++                }
++                updatingText = false
++            }
++        }
++
++        net.customDnsFallbackSwitch.isChecked = saved.autoFallbackEnabled
++        net.customDnsDomesticFallbackSwitch.isChecked = saved.preferDomesticFallback
++        net.customDnsProtocolSpinner.setSelection(protocols.indexOf(selectedProtocol).coerceAtLeast(0), false)
++        net.customDnsProviderSpinner.setSelection(providers.indexOf(selectedProvider).coerceAtLeast(0), false)
++        syncVisibilityAndAddress()
++        updateStatusText()
++
++        net.customDnsAddressesInput.doAfterTextChanged { editable ->
++            if (!updatingText && selectedProvider == DnsProvider.CUSTOM) {
++                cachedCustomAddresses = editable?.toString().orEmpty()
++            }
++        }
++
++        net.customDnsFallbackSwitch.setOnCheckedChangeListener { _, _ ->
++            syncVisibilityAndAddress()
++        }
++
++        net.customDnsProtocolSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
++            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
++                val next = protocols.getOrElse(position) { DnsProtocol.SYSTEM }
++                if (next != selectedProtocol) {
++                    selectedProtocol = next
++                    syncVisibilityAndAddress()
++                }
++            }
++
++            override fun onNothingSelected(parent: AdapterView<*>?) {}
++        }
++
++        net.customDnsProviderSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
++            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
++                val next = providers.getOrElse(position) { DnsProvider.CUSTOM }
++                if (next != selectedProvider) {
++                    if (selectedProvider == DnsProvider.CUSTOM) {
++                        cachedCustomAddresses = net.customDnsAddressesInput.text?.toString().orEmpty()
++                    }
++                    selectedProvider = next
++                    syncVisibilityAndAddress()
++                }
++            }
++
++            override fun onNothingSelected(parent: AdapterView<*>?) {}
++        }
++
++        val buildCurrentSettings = {
++            CustomDnsSettings(
++                protocol = selectedProtocol,
++                provider = selectedProvider,
++                customAddresses = cachedCustomAddresses.trim(),
++                autoFallbackEnabled = net.customDnsFallbackSwitch.isChecked,
++                preferDomesticFallback = net.customDnsDomesticFallbackSwitch.isChecked
++            )
++        }
++
++        net.customDnsApplyButton.setOnClickListener {
++            val candidate = buildCurrentSettings()
++            if (candidate.protocol != DnsProtocol.SYSTEM && candidate.resolvedPrimaryEndpoints().isEmpty()) {
++                val toastMessage = getString(R.string.settings_custom_dns_invalid_toast)
++                (requireActivity() as GenericActivity).showRedToast(toastMessage, R.drawable.warning_circle)
++                return@setOnClickListener
++            }
++            dnsManager.prefs.save(candidate)
++            coreContext.postOnCoreThread {
++                val core = if (coreContext.isCoreAvailable()) coreContext.core else null
++                dnsManager.reloadAndApply(core)
++                coreContext.postOnMainThread {
++                    if (isAdded) {
++                        updateStatusText()
++                        val toastMessage = getString(R.string.settings_custom_dns_applied_toast)
++                        (requireActivity() as GenericActivity).showGreenToast(toastMessage, R.drawable.check)
++                    }
++                }
++            }
++        }
++
++        net.customDnsTestButton.setOnClickListener {
++            val candidate = buildCurrentSettings()
++            net.customDnsTestResult.text = getString(R.string.settings_custom_dns_testing)
++            val testDomain = try {
++                if (coreContext.isCoreAvailable()) {
++                    coreContext.core.defaultAccount?.params?.domain?.takeIf { it.isNotBlank() } ?: "example.com"
++                } else {
++                    "example.com"
++                }
++            } catch (_: Exception) {
++                "example.com"
++            }
++            Thread {
++                val report = dnsManager.runSelfTest(testDomain, candidate)
++                activity?.runOnUiThread {
++                    if (isAdded) {
++                        net.customDnsTestResult.text = report
++                    }
++                }
++            }.start()
++        }
++    }
+ }
+diff --git a/app/src/main/res/layout/settings_network.xml b/app/src/main/res/layout/settings_network.xml
+index 93e0eb0..c1a1418 100644
+--- a/app/src/main/res/layout/settings_network.xml
++++ b/app/src/main/res/layout/settings_network.xml
+@@ -74,6 +74,234 @@
+             app:layout_constraintEnd_toEndOf="parent"
+             app:layout_constraintTop_toBottomOf="@id/wifi_only_switch" />
+ 
++        <androidx.appcompat.widget.AppCompatTextView
++            style="@style/settings_title_padding_style"
++            android:id="@+id/custom_dns_protocol_label"
++            android:layout_width="wrap_content"
++            android:layout_height="wrap_content"
++            android:layout_marginStart="16dp"
++            android:layout_marginTop="20dp"
++            android:text="@string/settings_custom_dns_protocol_title"
++            android:labelFor="@id/custom_dns_protocol_spinner"
++            app:layout_constraintStart_toStartOf="parent"
++            app:layout_constraintTop_toBottomOf="@id/ipv6_enabled_switch" />
++
++        <androidx.appcompat.widget.AppCompatSpinner
++            style="@style/default_text_style"
++            android:id="@+id/custom_dns_protocol_spinner"
++            android:layout_width="0dp"
++            android:layout_height="50dp"
++            android:layout_marginStart="16dp"
++            android:layout_marginEnd="16dp"
++            android:paddingStart="20dp"
++            android:paddingEnd="40dp"
++            android:textSize="14sp"
++            android:textColor="@color/gray_main2_600"
++            android:gravity="center_vertical"
++            android:overlapAnchor="false"
++            android:dropDownVerticalOffset="2dp"
++            android:spinnerMode="dropdown"
++            android:popupBackground="@drawable/shape_squircle_white_background"
++            android:background="@drawable/edit_text_background"
++            app:layout_constraintTop_toBottomOf="@id/custom_dns_protocol_label"
++            app:layout_constraintStart_toStartOf="parent"
++            app:layout_constraintEnd_toEndOf="parent" />
++
++        <ImageView
++            android:id="@+id/custom_dns_protocol_caret"
++            android:layout_width="wrap_content"
++            android:layout_height="wrap_content"
++            android:layout_marginEnd="16dp"
++            android:src="@drawable/caret_down"
++            android:contentDescription="@null"
++            app:tint="?attr/color_main2_600"
++            app:layout_constraintTop_toTopOf="@id/custom_dns_protocol_spinner"
++            app:layout_constraintBottom_toBottomOf="@id/custom_dns_protocol_spinner"
++            app:layout_constraintEnd_toEndOf="@id/custom_dns_protocol_spinner" />
++
++        <androidx.appcompat.widget.AppCompatTextView
++            style="@style/settings_title_padding_style"
++            android:id="@+id/custom_dns_provider_label"
++            android:layout_width="wrap_content"
++            android:layout_height="wrap_content"
++            android:layout_marginStart="16dp"
++            android:layout_marginTop="14dp"
++            android:text="@string/settings_custom_dns_provider_title"
++            android:labelFor="@id/custom_dns_provider_spinner"
++            app:layout_constraintStart_toStartOf="parent"
++            app:layout_constraintTop_toBottomOf="@id/custom_dns_protocol_spinner" />
++
++        <androidx.appcompat.widget.AppCompatSpinner
++            style="@style/default_text_style"
++            android:id="@+id/custom_dns_provider_spinner"
++            android:layout_width="0dp"
++            android:layout_height="50dp"
++            android:layout_marginStart="16dp"
++            android:layout_marginEnd="16dp"
++            android:paddingStart="20dp"
++            android:paddingEnd="40dp"
++            android:textSize="14sp"
++            android:textColor="@color/gray_main2_600"
++            android:gravity="center_vertical"
++            android:overlapAnchor="false"
++            android:dropDownVerticalOffset="2dp"
++            android:spinnerMode="dropdown"
++            android:popupBackground="@drawable/shape_squircle_white_background"
++            android:background="@drawable/edit_text_background"
++            app:layout_constraintTop_toBottomOf="@id/custom_dns_provider_label"
++            app:layout_constraintStart_toStartOf="parent"
++            app:layout_constraintEnd_toEndOf="parent" />
++
++        <ImageView
++            android:id="@+id/custom_dns_provider_caret"
++            android:layout_width="wrap_content"
++            android:layout_height="wrap_content"
++            android:layout_marginEnd="16dp"
++            android:src="@drawable/caret_down"
++            android:contentDescription="@null"
++            app:tint="?attr/color_main2_600"
++            app:layout_constraintTop_toTopOf="@id/custom_dns_provider_spinner"
++            app:layout_constraintBottom_toBottomOf="@id/custom_dns_provider_spinner"
++            app:layout_constraintEnd_toEndOf="@id/custom_dns_provider_spinner" />
++
++        <androidx.appcompat.widget.AppCompatTextView
++            style="@style/settings_title_padding_style"
++            android:id="@+id/custom_dns_addresses_label"
++            android:layout_width="0dp"
++            android:layout_height="wrap_content"
++            android:layout_marginStart="16dp"
++            android:layout_marginEnd="16dp"
++            android:layout_marginTop="14dp"
++            android:text="@string/settings_custom_dns_addresses_title"
++            android:labelFor="@id/custom_dns_addresses_input"
++            app:layout_constraintStart_toStartOf="parent"
++            app:layout_constraintEnd_toEndOf="parent"
++            app:layout_constraintTop_toBottomOf="@id/custom_dns_provider_spinner" />
++
++        <androidx.appcompat.widget.AppCompatEditText
++            style="@style/default_text_style"
++            android:id="@+id/custom_dns_addresses_input"
++            android:layout_width="0dp"
++            android:layout_height="wrap_content"
++            android:minHeight="68dp"
++            android:layout_marginStart="16dp"
++            android:layout_marginEnd="16dp"
++            android:paddingStart="16dp"
++            android:paddingEnd="16dp"
++            android:paddingTop="12dp"
++            android:paddingBottom="12dp"
++            android:textSize="13sp"
++            android:gravity="top|start"
++            android:inputType="textMultiLine|textUri|textNoSuggestions"
++            android:maxLines="5"
++            android:background="@drawable/edit_text_background"
++            android:hint="@string/settings_custom_dns_addresses_hint"
++            app:layout_constraintTop_toBottomOf="@id/custom_dns_addresses_label"
++            app:layout_constraintStart_toStartOf="parent"
++            app:layout_constraintEnd_toEndOf="parent" />
++
++        <androidx.appcompat.widget.AppCompatTextView
++            style="@style/settings_title_style"
++            android:id="@+id/custom_dns_fallback_title"
++            android:layout_width="0dp"
++            android:layout_height="wrap_content"
++            android:layout_marginStart="16dp"
++            android:layout_marginEnd="10dp"
++            android:text="@string/settings_custom_dns_fallback_title"
++            android:maxLines="2"
++            android:ellipsize="end"
++            android:labelFor="@id/custom_dns_fallback_switch"
++            app:layout_constraintTop_toTopOf="@id/custom_dns_fallback_switch"
++            app:layout_constraintBottom_toBottomOf="@id/custom_dns_fallback_switch"
++            app:layout_constraintStart_toStartOf="parent"
++            app:layout_constraintEnd_toStartOf="@id/custom_dns_fallback_switch" />
++
++        <com.google.android.material.materialswitch.MaterialSwitch
++            style="@style/material_switch_style"
++            android:id="@+id/custom_dns_fallback_switch"
++            android:layout_width="wrap_content"
++            android:layout_height="wrap_content"
++            android:layout_marginTop="16dp"
++            android:layout_marginEnd="16dp"
++            app:layout_constraintEnd_toEndOf="parent"
++            app:layout_constraintTop_toBottomOf="@id/custom_dns_addresses_input" />
++
++        <androidx.appcompat.widget.AppCompatTextView
++            style="@style/settings_title_style"
++            android:id="@+id/custom_dns_domestic_fallback_title"
++            android:layout_width="0dp"
++            android:layout_height="wrap_content"
++            android:layout_marginStart="16dp"
++            android:layout_marginEnd="10dp"
++            android:text="@string/settings_custom_dns_domestic_fallback_title"
++            android:maxLines="2"
++            android:ellipsize="end"
++            android:labelFor="@id/custom_dns_domestic_fallback_switch"
++            app:layout_constraintTop_toTopOf="@id/custom_dns_domestic_fallback_switch"
++            app:layout_constraintBottom_toBottomOf="@id/custom_dns_domestic_fallback_switch"
++            app:layout_constraintStart_toStartOf="parent"
++            app:layout_constraintEnd_toStartOf="@id/custom_dns_domestic_fallback_switch" />
++
++        <com.google.android.material.materialswitch.MaterialSwitch
++            style="@style/material_switch_style"
++            android:id="@+id/custom_dns_domestic_fallback_switch"
++            android:layout_width="wrap_content"
++            android:layout_height="wrap_content"
++            android:layout_marginTop="12dp"
++            android:layout_marginEnd="16dp"
++            app:layout_constraintEnd_toEndOf="parent"
++            app:layout_constraintTop_toBottomOf="@id/custom_dns_fallback_switch" />
++
++        <LinearLayout
++            android:id="@+id/custom_dns_buttons_row"
++            android:layout_width="0dp"
++            android:layout_height="wrap_content"
++            android:layout_marginStart="16dp"
++            android:layout_marginEnd="16dp"
++            android:layout_marginTop="16dp"
++            android:orientation="horizontal"
++            app:layout_constraintTop_toBottomOf="@id/custom_dns_domestic_fallback_switch"
++            app:layout_constraintStart_toStartOf="parent"
++            app:layout_constraintEnd_toEndOf="parent">
++
++            <androidx.appcompat.widget.AppCompatTextView
++                style="@style/primary_button_label_style"
++                android:id="@+id/custom_dns_apply_button"
++                android:layout_width="0dp"
++                android:layout_height="44dp"
++                android:layout_weight="1"
++                android:layout_marginEnd="8dp"
++                android:gravity="center"
++                android:background="@drawable/primary_button_background"
++                android:text="@string/settings_custom_dns_apply" />
++
++            <androidx.appcompat.widget.AppCompatTextView
++                style="@style/secondary_button_label_style"
++                android:id="@+id/custom_dns_test_button"
++                android:layout_width="0dp"
++                android:layout_height="44dp"
++                android:layout_weight="1"
++                android:layout_marginStart="8dp"
++                android:gravity="center"
++                android:background="@drawable/secondary_button_background"
++                android:text="@string/settings_custom_dns_test" />
++
++        </LinearLayout>
++
++        <androidx.appcompat.widget.AppCompatTextView
++            style="@style/default_text_style"
++            android:id="@+id/custom_dns_test_result"
++            android:layout_width="0dp"
++            android:layout_height="wrap_content"
++            android:layout_marginStart="16dp"
++            android:layout_marginEnd="16dp"
++            android:layout_marginTop="10dp"
++            android:textSize="12sp"
++            android:textColor="@color/gray_main2_600"
++            app:layout_constraintTop_toBottomOf="@id/custom_dns_buttons_row"
++            app:layout_constraintStart_toStartOf="parent"
++            app:layout_constraintEnd_toEndOf="parent" />
++
+     </androidx.constraintlayout.widget.ConstraintLayout>
+ 
+ </layout>
+\ No newline at end of file
+diff --git a/app/src/main/res/values-zh-rCN/strings_custom_dns.xml b/app/src/main/res/values-zh-rCN/strings_custom_dns.xml
+new file mode 100644
+index 0000000..85a8cd0
+--- /dev/null
++++ b/app/src/main/res/values-zh-rCN/strings_custom_dns.xml
+@@ -0,0 +1,30 @@
++<?xml version="1.0" encoding="utf-8"?>
++<resources>
++    <string name="settings_custom_dns_protocol_title">DNS 协议类型</string>
++    <string name="settings_custom_dns_provider_title">DNS 服务商 (Provider)</string>
++    <string name="settings_custom_dns_addresses_title">DNS 服务器地址（格式 地址:端口，可填多个）</string>
++    <string name="settings_custom_dns_addresses_hint">如 223.5.5.5:853 或 host:port/dns-query</string>
++    <string name="settings_custom_dns_fallback_title">首选 DNS 失效时自动回退常用 DNS</string>
++    <string name="settings_custom_dns_domestic_fallback_title">回退时优先使用国内 DNS</string>
++    <string name="settings_custom_dns_apply">保存并应用</string>
++    <string name="settings_custom_dns_test">测试 DNS</string>
++    <string name="settings_custom_dns_testing">正在测试 DNS...</string>
++    <string name="settings_custom_dns_applied_toast">DNS 设置已应用并触发重新注册</string>
++    <string name="settings_custom_dns_invalid_toast">请至少填写一个有效的 DNS 地址</string>
++    <string name="settings_custom_dns_status_system">当前：系统默认 DNS</string>
++    <string name="settings_custom_dns_status_proxy">当前本地转发器：%s</string>
++
++    <string name="settings_custom_dns_proto_system">系统默认</string>
++    <string name="settings_custom_dns_proto_udp">UDP（默认端口 53）</string>
++    <string name="settings_custom_dns_proto_tcp">TCP（默认端口 53）</string>
++    <string name="settings_custom_dns_proto_dot">DoT（默认端口 853）</string>
++    <string name="settings_custom_dns_proto_doh">DoH（默认端口 443）</string>
++
++    <string name="settings_custom_dns_provider_custom">自定义 (Custom)</string>
++    <string name="settings_custom_dns_provider_alidns">AliDNS（阿里）</string>
++    <string name="settings_custom_dns_provider_dnspod">DNSPod（腾讯）</string>
++    <string name="settings_custom_dns_provider_mozilla_cf">Mozilla Cloudflare</string>
++    <string name="settings_custom_dns_provider_cloudflare">Cloudflare</string>
++    <string name="settings_custom_dns_provider_google">Google</string>
++    <string name="settings_custom_dns_provider_quad9">Quad9</string>
++</resources>
+diff --git a/app/src/main/res/values/strings_custom_dns.xml b/app/src/main/res/values/strings_custom_dns.xml
+new file mode 100644
+index 0000000..ba5796d
+--- /dev/null
++++ b/app/src/main/res/values/strings_custom_dns.xml
+@@ -0,0 +1,30 @@
++<?xml version="1.0" encoding="utf-8"?>
++<resources>
++    <string name="settings_custom_dns_protocol_title">DNS protocol</string>
++    <string name="settings_custom_dns_provider_title">DNS provider</string>
++    <string name="settings_custom_dns_addresses_title">DNS server address (address:port, multiple allowed)</string>
++    <string name="settings_custom_dns_addresses_hint">e.g. 223.5.5.5:853 or host:port/dns-query</string>
++    <string name="settings_custom_dns_fallback_title">Auto fallback to public DNS on failure</string>
++    <string name="settings_custom_dns_domestic_fallback_title">Prefer domestic DNS when falling back</string>
++    <string name="settings_custom_dns_apply">Save &amp; Apply</string>
++    <string name="settings_custom_dns_test">Test DNS</string>
++    <string name="settings_custom_dns_testing">Testing DNS...</string>
++    <string name="settings_custom_dns_applied_toast">Custom DNS settings applied</string>
++    <string name="settings_custom_dns_invalid_toast">Please enter at least one valid DNS address</string>
++    <string name="settings_custom_dns_status_system">Active: System default DNS</string>
++    <string name="settings_custom_dns_status_proxy">Active loopback proxy: %s</string>
++
++    <string name="settings_custom_dns_proto_system">System default</string>
++    <string name="settings_custom_dns_proto_udp">UDP (default port 53)</string>
++    <string name="settings_custom_dns_proto_tcp">TCP (default port 53)</string>
++    <string name="settings_custom_dns_proto_dot">DoT (default port 853)</string>
++    <string name="settings_custom_dns_proto_doh">DoH (default port 443)</string>
++
++    <string name="settings_custom_dns_provider_custom">Custom</string>
++    <string name="settings_custom_dns_provider_alidns">AliDNS</string>
++    <string name="settings_custom_dns_provider_dnspod">DNSPod (Tencent)</string>
++    <string name="settings_custom_dns_provider_mozilla_cf">Mozilla Cloudflare</string>
++    <string name="settings_custom_dns_provider_cloudflare">Cloudflare</string>
++    <string name="settings_custom_dns_provider_google">Google</string>
++    <string name="settings_custom_dns_provider_quad9">Quad9</string>
++</resources>
