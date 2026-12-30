@@ -1,3 +1,16 @@
+diff --git a/app/build.gradle.kts b/app/build.gradle.kts
+index c2c46c8..0744ec3 100644
+--- a/app/build.gradle.kts
++++ b/app/build.gradle.kts
+@@ -265,6 +265,8 @@ dependencies {
+     implementation(libs.photoview)
+     // https://github.com/openid/AppAuth-Android/blob/master/LICENSE Apache v2.0
+     implementation(libs.openid.appauth)
++    // Chromium Cronet embedded stack for DoH HTTP/3 (QUIC) with H2 fallback
++    implementation("org.chromium.net:cronet-embedded:143.7445.0")
+ 
+     implementation(libs.linphone)
+ }
 diff --git a/app/src/main/java/org/linphone/core/CoreContext.kt b/app/src/main/java/org/linphone/core/CoreContext.kt
 index 1f5f900..1383cbb 100644
 --- a/app/src/main/java/org/linphone/core/CoreContext.kt
@@ -43,6 +56,249 @@ index 1f5f900..1383cbb 100644
          telecomManager.onCoreStopped(core)
          notificationsManager.onCoreStopped(core)
      }
+diff --git a/app/src/main/java/org/linphone/core/customdns/CronetDohClient.kt b/app/src/main/java/org/linphone/core/customdns/CronetDohClient.kt
+new file mode 100644
+index 0000000..97c9df6
+--- /dev/null
++++ b/app/src/main/java/org/linphone/core/customdns/CronetDohClient.kt
+@@ -0,0 +1,237 @@
++package org.linphone.core.customdns
++
++import android.content.Context
++import org.chromium.net.CronetEngine
++import org.chromium.net.CronetException
++import org.chromium.net.UploadDataProviders
++import org.chromium.net.UrlRequest
++import org.chromium.net.UrlResponseInfo
++import org.linphone.core.tools.Log
++import java.io.ByteArrayOutputStream
++import java.net.SocketTimeoutException
++import java.nio.ByteBuffer
++import java.util.concurrent.CountDownLatch
++import java.util.concurrent.ExecutorService
++import java.util.concurrent.Executors
++import java.util.concurrent.TimeUnit
++import java.util.concurrent.atomic.AtomicReference
++
++data class DohResponse(
++    val body: ByteArray,
++    val negotiatedProtocol: String
++)
++
++class CronetDohClient(private val context: Context) {
++    companion object {
++        private const val TAG = "[CustomDNS-H3]"
++        private const val MAX_RESPONSE_BYTES = 65535
++        private const val CHUNK_SIZE = 16384
++
++        private val DEFAULT_QUIC_HINTS = listOf(
++            "mozilla.cloudflare-dns.com" to 443,
++            "dns.quad9.net" to 443,
++            "1.1.1.1" to 443,
++            "cloudflare-dns.com" to 443,
++            "dns.google" to 443,
++            "8.8.8.8" to 443,
++            "9.9.9.9" to 443,
++            "223.5.5.5" to 443,
++            "223.6.6.6" to 443,
++            "dns.alidns.com" to 443,
++            "1.12.12.12" to 443,
++            "doh.pub" to 443
++        )
++    }
++
++    private val lock = Any()
++    private val hintedOrigins = LinkedHashSet<Pair<String, Int>>().apply {
++        addAll(DEFAULT_QUIC_HINTS)
++    }
++
++    @Volatile
++    private var engine: CronetEngine? = null
++
++    private var callbackExecutor: ExecutorService? = null
++
++    private fun ensureExecutorLocked(): ExecutorService {
++        val existing = callbackExecutor
++        if (existing == null || existing.isShutdown || existing.isTerminated) {
++            val created = Executors.newFixedThreadPool(4) { r ->
++                Thread(r, "CronetDohCb").apply { isDaemon = true }
++            }
++            callbackExecutor = created
++            return created
++        }
++        return existing
++    }
++
++    private fun buildEngineLocked(): CronetEngine {
++        val builder = CronetEngine.Builder(context.applicationContext)
++            .enableQuic(true)
++            .enableHttp2(true)
++            .enableHttpCache(CronetEngine.Builder.HTTP_CACHE_IN_MEMORY, 1024L * 1024L)
++        for ((host, port) in hintedOrigins) {
++            try {
++                builder.addQuicHint(host, port, port)
++            } catch (e: Exception) {
++                Log.w("$TAG Failed to add QUIC hint for [$host:$port]: $e")
++            }
++        }
++        return builder.build().also {
++            Log.i("$TAG CronetEngine initialized with ${hintedOrigins.size} QUIC hints")
++        }
++    }
++
++    fun ensureQuicHints(endpoints: List<DnsEndpoint>) {
++        val newOrigins = endpoints
++            .filter { it.protocol == DnsProtocol.DOH }
++            .map { it.host.trim().lowercase() to it.port }
++            .filter { it.first.isNotEmpty() }
++        if (newOrigins.isEmpty()) return
++
++        synchronized(lock) {
++            val added = hintedOrigins.addAll(newOrigins)
++            if (added && engine != null) {
++                val old = engine
++                engine = buildEngineLocked()
++                if (old != null) {
++                    val exec = ensureExecutorLocked()
++                    exec.execute {
++                        try {
++                            old.shutdown()
++                        } catch (_: Exception) {
++                        }
++                    }
++                }
++            }
++        }
++    }
++
++    private fun getOrCreateEngine(): Pair<CronetEngine, ExecutorService> {
++        synchronized(lock) {
++            val exec = ensureExecutorLocked()
++            val existing = engine
++            if (existing != null) return existing to exec
++            val created = buildEngineLocked()
++            engine = created
++            return created to exec
++        }
++    }
++
++    fun postDnsMessage(url: String, query: ByteArray, timeoutMs: Int): DohResponse {
++        val (cronet, executor) = getOrCreateEngine()
++        val latch = CountDownLatch(1)
++        val resultRef = AtomicReference<DohResponse?>(null)
++        val errorRef = AtomicReference<Throwable?>(null)
++        val out = ByteArrayOutputStream(512)
++        val protoRef = AtomicReference("h3/h2")
++        val statusRef = AtomicReference(0)
++
++        val callback = object : UrlRequest.Callback() {
++            override fun onRedirectReceived(
++                request: UrlRequest,
++                info: UrlResponseInfo,
++                newLocationUrl: String
++            ) {
++                request.followRedirect()
++            }
++
++            override fun onResponseStarted(request: UrlRequest, info: UrlResponseInfo) {
++                statusRef.set(info.httpStatusCode)
++                val proto = info.negotiatedProtocol.orEmpty()
++                if (proto.isNotBlank()) {
++                    protoRef.set(proto)
++                }
++                if (info.httpStatusCode != 200) {
++                    errorRef.set(IllegalStateException("HTTP ${info.httpStatusCode} ($proto)"))
++                    request.cancel()
++                    latch.countDown()
++                    return
++                }
++                request.read(ByteBuffer.allocateDirect(CHUNK_SIZE))
++            }
++
++            override fun onReadCompleted(
++                request: UrlRequest,
++                info: UrlResponseInfo,
++                byteBuffer: ByteBuffer
++            ) {
++                byteBuffer.flip()
++                val remaining = byteBuffer.remaining()
++                if (remaining > 0) {
++                    if (out.size() + remaining > MAX_RESPONSE_BYTES) {
++                        errorRef.set(IllegalStateException("DoH response too large"))
++                        request.cancel()
++                        latch.countDown()
++                        return
++                    }
++                    val tmp = ByteArray(remaining)
++                    byteBuffer.get(tmp)
++                    out.write(tmp)
++                }
++                byteBuffer.clear()
++                request.read(byteBuffer)
++            }
++
++            override fun onSucceeded(request: UrlRequest, info: UrlResponseInfo) {
++                val proto = info.negotiatedProtocol?.takeIf { it.isNotBlank() } ?: protoRef.get()
++                resultRef.set(DohResponse(out.toByteArray(), proto))
++                latch.countDown()
++            }
++
++            override fun onFailed(
++                request: UrlRequest,
++                info: UrlResponseInfo?,
++                error: CronetException
++            ) {
++                errorRef.set(error)
++                latch.countDown()
++            }
++
++            override fun onCanceled(request: UrlRequest, info: UrlResponseInfo?) {
++                if (errorRef.get() == null) {
++                    errorRef.set(SocketTimeoutException("Cronet DoH canceled"))
++                }
++                latch.countDown()
++            }
++        }
++
++        val request = cronet.newUrlRequestBuilder(url, callback, executor)
++            .setHttpMethod("POST")
++            .addHeader("Content-Type", "application/dns-message")
++            .addHeader("Accept", "application/dns-message")
++            .setUploadDataProvider(UploadDataProviders.create(query), executor)
++            .build()
++
++        request.start()
++
++        val finished = try {
++            latch.await(timeoutMs.toLong(), TimeUnit.MILLISECONDS)
++        } catch (e: InterruptedException) {
++            request.cancel()
++            throw e
++        }
++        if (!finished) {
++            request.cancel()
++            throw SocketTimeoutException("Cronet DoH timeout (${timeoutMs}ms)")
++        }
++
++        errorRef.get()?.let { throw it }
++        return resultRef.get()
++            ?: throw IllegalStateException("Cronet DoH empty response (status=${statusRef.get()})")
++    }
++
++    fun shutdown() {
++        synchronized(lock) {
++            val old = engine
++            engine = null
++            val exec = callbackExecutor
++            callbackExecutor = null
++            try {
++                old?.shutdown()
++            } catch (_: Exception) {
++            }
++            exec?.shutdownNow()
++        }
++    }
++}
 diff --git a/app/src/main/java/org/linphone/core/customdns/CustomDnsConfig.kt b/app/src/main/java/org/linphone/core/customdns/CustomDnsConfig.kt
 new file mode 100644
 index 0000000..9ab6521
@@ -393,10 +649,10 @@ index 0000000..9ab6521
 +}
 diff --git a/app/src/main/java/org/linphone/core/customdns/CustomDnsProxyManager.kt b/app/src/main/java/org/linphone/core/customdns/CustomDnsProxyManager.kt
 new file mode 100644
-index 0000000..91793e3
+index 0000000..32fb6f9
 --- /dev/null
 +++ b/app/src/main/java/org/linphone/core/customdns/CustomDnsProxyManager.kt
-@@ -0,0 +1,742 @@
+@@ -0,0 +1,771 @@
 +package org.linphone.core.customdns
 +
 +import android.content.Context
@@ -432,9 +688,9 @@ index 0000000..91793e3
 +        private const val PROXY_PORT_START = 49300
 +        private const val PROXY_PORT_END = 49340
 +
-+        private const val PRIMARY_TIMEOUT_MS = 1500
-+        private const val FALLBACK_TIMEOUT_MS = 1800
-+        private const val HEDGE_DELAY_MS = 650L
++        private const val PRIMARY_TIMEOUT_MS = 2200
++        private const val FALLBACK_TIMEOUT_MS = 2200
++        private const val HEDGE_DELAY_MS = 850L
 +        private const val MAX_UDP_SIZE = 4096
 +
 +        private const val CIRCUIT_FAIL_THRESHOLD = 2
@@ -461,10 +717,16 @@ index 0000000..91793e3
 +        val response: ByteArray,
 +        val endpoint: DnsEndpoint,
 +        val usedFallback: Boolean,
-+        val elapsedMs: Long
++        val elapsedMs: Long,
++        val negotiatedProtocol: String
 +    )
 +
 +    val prefs = CustomDnsPrefs(context)
++
++    private val cronetDoh = CronetDohClient(context)
++
++    @Volatile
++    private var cronetUnavailable = false
 +
 +    @Volatile
 +    private var settings: CustomDnsSettings = CustomDnsSettings()
@@ -510,6 +772,7 @@ index 0000000..91793e3
 +            applyToCore(core)
 +            return
 +        }
++        cronetDoh.ensureQuicHints(settings.resolvedPrimaryEndpoints())
 +        if (!running.get()) {
 +            startProxyLocked()
 +        }
@@ -523,6 +786,7 @@ index 0000000..91793e3
 +        if (settings.protocol == DnsProtocol.SYSTEM) {
 +            stopProxyLocked()
 +        } else {
++            cronetDoh.ensureQuicHints(settings.resolvedPrimaryEndpoints())
 +            ensureWorkersLocked()
 +            if (!running.get()) {
 +                startProxyLocked()
@@ -542,6 +806,7 @@ index 0000000..91793e3
 +    fun stop() {
 +        unregisterNetworkCallback()
 +        stopProxyLocked()
++        cronetDoh.shutdown()
 +        workers?.shutdownNow()
 +        workers = null
 +    }
@@ -750,7 +1015,7 @@ index 0000000..91793e3
 +                    startMs = startMs
 +                )
 +                if (res != null) {
-+                    Log.w("$TAG Fallback upstream [${res.endpoint.id()}] answered in ${res.elapsedMs}ms")
++                    Log.w("$TAG Fallback upstream [${res.endpoint.id()}] (${res.negotiatedProtocol}) answered in ${res.elapsedMs}ms")
 +                    return res
 +                }
 +            }
@@ -785,7 +1050,7 @@ index 0000000..91793e3
 +            val resp = querySingleEndpoint(ep, query, timeoutMs)
 +            return if (resp != null) {
 +                recordSuccess(ep)
-+                QueryResult(resp, ep, usedFallback, SystemClock.elapsedRealtime() - startMs)
++                QueryResult(resp.first, ep, usedFallback, SystemClock.elapsedRealtime() - startMs, resp.second)
 +            } else {
 +                null
 +            }
@@ -818,10 +1083,11 @@ index 0000000..91793e3
 +                    if (resp != null) {
 +                        recordSuccess(ep)
 +                        val res = QueryResult(
-+                            resp,
++                            resp.first,
 +                            ep,
 +                            usedFallback,
-+                            SystemClock.elapsedRealtime() - startMs
++                            SystemClock.elapsedRealtime() - startMs,
++                            resp.second
 +                        )
 +                        if (winner.compareAndSet(null, res)) {
 +                            latch.countDown()
@@ -844,15 +1110,16 @@ index 0000000..91793e3
 +        endpoint: DnsEndpoint,
 +        query: ByteArray,
 +        timeoutMs: Int
-+    ): ByteArray? {
++    ): Pair<ByteArray, String>? {
 +        return try {
-+            val resp = when (endpoint.protocol) {
-+                DnsProtocol.UDP -> queryUdp(endpoint, query, timeoutMs)
-+                DnsProtocol.TCP -> queryTcp(endpoint, query, timeoutMs)
-+                DnsProtocol.DOT -> queryDot(endpoint, query, timeoutMs)
++            val result: Pair<ByteArray, String>? = when (endpoint.protocol) {
++                DnsProtocol.UDP -> queryUdp(endpoint, query, timeoutMs)?.let { it to "udp" }
++                DnsProtocol.TCP -> queryTcp(endpoint, query, timeoutMs)?.let { it to "tcp" }
++                DnsProtocol.DOT -> queryDot(endpoint, query, timeoutMs)?.let { it to "dot" }
 +                DnsProtocol.DOH -> queryDoh(endpoint, query, timeoutMs)
 +                DnsProtocol.SYSTEM -> null
 +            }
++            val resp = result?.first
 +            if (resp == null || resp.size < 12) {
 +                recordFailure(endpoint, "empty_or_short_response")
 +                return null
@@ -863,7 +1130,7 @@ index 0000000..91793e3
 +                recordFailure(endpoint, "rcode=$rcode")
 +                return null
 +            }
-+            resp
++            result
 +        } catch (e: Exception) {
 +            recordFailure(endpoint, e.javaClass.simpleName + ":" + (e.message ?: ""))
 +            null
@@ -934,10 +1201,22 @@ index 0000000..91793e3
 +        return resp
 +    }
 +
-+    private fun queryDoh(endpoint: DnsEndpoint, query: ByteArray, timeoutMs: Int): ByteArray? {
++    private fun queryDoh(endpoint: DnsEndpoint, query: ByteArray, timeoutMs: Int): Pair<ByteArray, String>? {
 +        val hostPart = DnsEndpoint.formatHostForUri(endpoint.host)
 +        val portPart = if (endpoint.port == 443) "" else ":${endpoint.port}"
-+        val url = URL("https://$hostPart$portPart${endpoint.dohPath}")
++        val urlStr = "https://$hostPart$portPart${endpoint.dohPath}"
++
++        if (!cronetUnavailable) {
++            try {
++                val res = cronetDoh.postDnsMessage(urlStr, query, timeoutMs)
++                return res.body to res.negotiatedProtocol
++            } catch (t: LinkageError) {
++                cronetUnavailable = true
++                Log.e("$TAG Cronet unavailable, falling back to HttpsURLConnection: $t")
++            }
++        }
++
++        val url = URL(urlStr)
 +        val conn = url.openConnection() as HttpsURLConnection
 +        try {
 +            conn.requestMethod = "POST"
@@ -956,7 +1235,7 @@ index 0000000..91793e3
 +            if (code != 200) {
 +                throw IllegalStateException("HTTP $code")
 +            }
-+            return conn.inputStream.use { it.readBytes() }
++            return conn.inputStream.use { it.readBytes() } to "h2/tcp"
 +        } finally {
 +            conn.disconnect()
 +        }
@@ -993,6 +1272,7 @@ index 0000000..91793e3
 +        if (primaries.isEmpty()) {
 +            return "未配置有效 DNS 地址，请检查输入格式。"
 +        }
++        cronetDoh.ensureQuicHints(primaries)
 +
 +        val checks = listOf(
 +            Triple("SRV", "_sips._tcp.$target", TYPE_SRV),
@@ -1008,7 +1288,12 @@ index 0000000..91793e3
 +            } else {
 +                val rcode = res.response[3].toInt() and 0x0F
 +                val answers = parseDnsAnswers(res.response)
-+                val tag = if (res.usedFallback) "容灾:${res.endpoint.displayText()}" else res.endpoint.displayText()
++                val protoTag = res.negotiatedProtocol.ifBlank { "?" }
++                val tag = if (res.usedFallback) {
++                    "容灾 $protoTag ${res.endpoint.displayText()}"
++                } else {
++                    "$protoTag ${res.endpoint.displayText()}"
++                }
 +                val body = when {
 +                    answers.isNotEmpty() -> answers.joinToString(", ")
 +                    rcode == RCODE_NOERROR -> "(无记录 / NOERROR)"
@@ -1351,10 +1636,10 @@ index 905ca4e..9900b23 100644
 +    }
  }
 diff --git a/app/src/main/res/layout/settings_network.xml b/app/src/main/res/layout/settings_network.xml
-index 93e0eb0..c1a1418 100644
+index 93e0eb0..13c1363 100644
 --- a/app/src/main/res/layout/settings_network.xml
 +++ b/app/src/main/res/layout/settings_network.xml
-@@ -74,6 +74,234 @@
+@@ -74,6 +74,248 @@
              app:layout_constraintEnd_toEndOf="parent"
              app:layout_constraintTop_toBottomOf="@id/wifi_only_switch" />
  
@@ -1549,23 +1834,37 @@ index 93e0eb0..c1a1418 100644
 +            app:layout_constraintEnd_toEndOf="parent">
 +
 +            <androidx.appcompat.widget.AppCompatTextView
-+                style="@style/primary_button_label_style"
++                style="@style/primary_dialog_button_label_style"
 +                android:id="@+id/custom_dns_apply_button"
 +                android:layout_width="0dp"
-+                android:layout_height="44dp"
++                android:layout_height="38dp"
 +                android:layout_weight="1"
 +                android:layout_marginEnd="8dp"
++                android:paddingTop="0dp"
++                android:paddingBottom="0dp"
++                android:paddingStart="12dp"
++                android:paddingEnd="12dp"
++                android:textSize="13sp"
++                android:includeFontPadding="false"
++                android:maxLines="1"
 +                android:gravity="center"
 +                android:background="@drawable/primary_button_background"
 +                android:text="@string/settings_custom_dns_apply" />
 +
 +            <androidx.appcompat.widget.AppCompatTextView
-+                style="@style/secondary_button_label_style"
++                style="@style/secondary_dialog_button_label_style"
 +                android:id="@+id/custom_dns_test_button"
 +                android:layout_width="0dp"
-+                android:layout_height="44dp"
++                android:layout_height="38dp"
 +                android:layout_weight="1"
 +                android:layout_marginStart="8dp"
++                android:paddingTop="0dp"
++                android:paddingBottom="0dp"
++                android:paddingStart="12dp"
++                android:paddingEnd="12dp"
++                android:textSize="13sp"
++                android:includeFontPadding="false"
++                android:maxLines="1"
 +                android:gravity="center"
 +                android:background="@drawable/secondary_button_background"
 +                android:text="@string/settings_custom_dns_test" />
