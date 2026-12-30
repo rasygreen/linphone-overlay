@@ -1,0 +1,936 @@
+diff --git a/app/src/main/java/org/linphone/core/CoreContext.kt b/app/src/main/java/org/linphone/core/CoreContext.kt
+index 1383cbb..0b60b90 100644
+--- a/app/src/main/java/org/linphone/core/CoreContext.kt
++++ b/app/src/main/java/org/linphone/core/CoreContext.kt
+@@ -39,6 +39,7 @@ import android.os.HandlerThread
+ import android.os.Looper
+ import android.os.PowerManager
+ import android.provider.Settings
++import android.widget.Toast
+ import androidx.annotation.AnyThread
+ import androidx.annotation.UiThread
+ import androidx.annotation.WorkerThread
+@@ -58,6 +59,7 @@ import org.linphone.core.tools.Log
+ import org.linphone.notifications.NotificationsManager
+ import org.linphone.overlay.record.OverlayRecordController
+ import org.linphone.telecom.TelecomManager
++import org.linphone.telecom.nativecall.DialResolution
+ import org.linphone.telecom.nativecall.NativeDialerTelecomManager
+ import org.linphone.utils.ActivityMonitor
+ import org.linphone.utils.AppUtils
+@@ -1052,11 +1054,12 @@ class CoreContext
+         address: Address,
+         forceZRTP: Boolean = false,
+         localAddress: Address? = null,
+-        skipNetworkReachabilityTest: Boolean = false
++        skipNetworkReachabilityTest: Boolean = false,
++        skipMultiServerTranslate: Boolean = false
+     ) {
+         val params = core.createCallParams(null)
+         params?.isVideoEnabled = false
+-        startCall(address, params, forceZRTP, localAddress, skipNetworkReachabilityTest)
++        startCall(address, params, forceZRTP, localAddress, skipNetworkReachabilityTest, skipMultiServerTranslate)
+     }
+ 
+     @WorkerThread
+@@ -1064,12 +1067,13 @@ class CoreContext
+         address: Address,
+         forceZRTP: Boolean = false,
+         localAddress: Address? = null,
+-        skipNetworkReachabilityTest: Boolean = false
++        skipNetworkReachabilityTest: Boolean = false,
++        skipMultiServerTranslate: Boolean = false
+     ) {
+         val params = core.createCallParams(null)
+         params?.isVideoEnabled = true
+         params?.videoDirection = MediaDirection.SendRecv
+-        startCall(address, params, forceZRTP, localAddress, skipNetworkReachabilityTest)
++        startCall(address, params, forceZRTP, localAddress, skipNetworkReachabilityTest, skipMultiServerTranslate)
+     }
+ 
+     @WorkerThread
+@@ -1078,13 +1082,40 @@ class CoreContext
+         callParams: CallParams? = null,
+         forceZRTP: Boolean = false,
+         localAddress: Address? = null,
+-        skipNetworkReachabilityTest: Boolean = false
++        skipNetworkReachabilityTest: Boolean = false,
++        skipMultiServerTranslate: Boolean = false
+     ) {
+         if (!skipNetworkReachabilityTest && !core.isNetworkReachable) {
+             Log.e("$TAG Network unreachable, abort outgoing call")
+             return
+         }
+ 
++        var effectiveAddress = address
++        val msManager = nativeDialerTelecomManager.multiServerDialingManager
++        if (!skipMultiServerTranslate && msManager.isMultiServerEnabled()) {
++            val defaultDomain = core.defaultAccount?.params?.domain.orEmpty()
++            val user = address.username.orEmpty()
++            if (user.isNotEmpty() && user.all { it.isDigit() } &&
++                (address.domain.isNullOrEmpty() || address.domain.equals(defaultDomain, ignoreCase = true))
++            ) {
++                when (val res = msManager.resolveDialTarget(user)) {
++                    is DialResolution.Resolved -> {
++                        effectiveAddress = core.interpretUrl(res.toSipUri(), false) ?: address
++                        Log.i("$TAG Multi-server in-app dial [$user] -> [${effectiveAddress.asStringUriOnly()}]")
++                    }
++                    is DialResolution.Error -> {
++                        val msg = msManager.formatErrorMessage(res)
++                        Log.w("$TAG Multi-server in-app dial rejected: $msg")
++                        postOnMainThread {
++                            Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
++                        }
++                        return
++                    }
++                    is DialResolution.Passthrough -> {}
++                }
++            }
++        }
++
+         val currentCall = core.currentCall
+         if (currentCall != null) {
+             Log.w(
+@@ -1095,7 +1126,7 @@ class CoreContext
+ 
+         val params = callParams ?: core.createCallParams(null)
+         if (params == null) {
+-            val call = core.inviteAddress(address)
++            val call = core.inviteAddress(effectiveAddress)
+             Log.w("$TAG Starting call $call without params")
+             return
+         }
+@@ -1104,7 +1135,7 @@ class CoreContext
+             params.mediaEncryption = MediaEncryption.ZRTP
+         }
+ 
+-        params.recordFile = LinphoneUtils.getRecordingFilePathForAddress(address)
++        params.recordFile = LinphoneUtils.getRecordingFilePathForAddress(effectiveAddress)
+         directP2PMuxManager.getMuxHeaderValue()?.let { muxPort ->
+             params.addCustomHeader("X-P2P-Mux", muxPort)
+         }
+@@ -1126,21 +1157,32 @@ class CoreContext
+                 )
+             }
+         } else {
+-            val defaultAccount = core.defaultAccount
+-            params.account = defaultAccount
+-            Log.i("$TAG No local address given, using default account [${defaultAccount?.params?.identityAddress?.asStringUriOnly()}]")
++            val targetDomain = effectiveAddress.domain.orEmpty()
++            val domainAccount = if (targetDomain.isNotEmpty()) {
++                core.accountList.find { it.params.domain.equals(targetDomain, ignoreCase = true) }
++            } else {
++                null
++            }
++            if (domainAccount != null) {
++                params.account = domainAccount
++                Log.i("$TAG Auto-selected account matching domain [$targetDomain]")
++            } else {
++                val defaultAccount = core.defaultAccount
++                params.account = defaultAccount
++                Log.i("$TAG No local address given, using default account [${defaultAccount?.params?.identityAddress?.asStringUriOnly()}]")
++            }
+         }
+ 
+-        val username = address.username.orEmpty()
+-        val domain = address.domain.orEmpty()
++        val username = effectiveAddress.username.orEmpty()
++        val domain = effectiveAddress.domain.orEmpty()
+         val account = params.account ?: core.defaultAccount
+         if (account != null && Compatibility.isIpAddress(domain)) {
+-            Log.i("$TAG SIP URI [${address.asStringUriOnly()}] seems to have an IP address as domain")
++            Log.i("$TAG SIP URI [${effectiveAddress.asStringUriOnly()}] seems to have an IP address as domain")
+             if (username.isNotEmpty() && (username.startsWith("+") || username.isDigitsOnly())) {
+                 val identityDomain = account.params.identityAddress?.domain
+                 Log.w("$TAG Username [$username] looks like a phone number, replacing domain [$domain] by the local account one [$identityDomain]")
+                 if (identityDomain != null) {
+-                    val newAddress = address.clone()
++                    val newAddress = effectiveAddress.clone()
+                     newAddress.domain = identityDomain
+ 
+                     core.inviteAddressWithParams(newAddress, params)
+@@ -1150,8 +1192,8 @@ class CoreContext
+             }
+         }
+ 
+-        core.inviteAddressWithParams(address, params)
+-        Log.i("$TAG Starting call to [${address.asStringUriOnly()}]")
++        core.inviteAddressWithParams(effectiveAddress, params)
++        Log.i("$TAG Starting call to [${effectiveAddress.asStringUriOnly()}]")
+     }
+ 
+     @WorkerThread
+diff --git a/app/src/main/java/org/linphone/telecom/nativecall/LinphoneConnectionService.kt b/app/src/main/java/org/linphone/telecom/nativecall/LinphoneConnectionService.kt
+index 0864563..4e7b8c3 100644
+--- a/app/src/main/java/org/linphone/telecom/nativecall/LinphoneConnectionService.kt
++++ b/app/src/main/java/org/linphone/telecom/nativecall/LinphoneConnectionService.kt
+@@ -25,6 +25,8 @@ import android.telecom.ConnectionService
+ import android.telecom.DisconnectCause
+ import android.telecom.PhoneAccountHandle
+ import android.telecom.TelecomManager as AndroidTelecomManager
++import android.widget.Toast
++import androidx.core.net.toUri
+ import org.linphone.LinphoneApplication.Companion.coreContext
+ import org.linphone.core.tools.Log
+ import org.linphone.utils.LinphoneUtils
+@@ -65,6 +67,39 @@ class LinphoneConnectionService : ConnectionService() {
+             uri.toString()
+         }
+ 
++        val nativeManager = coreContext.nativeDialerTelecomManager
++        val msManager = nativeManager.multiServerDialingManager
++        val resolution = msManager.resolveDialTarget(target)
++        val effectiveTarget: String
++        val preferredDomain: String?
++
++        when (resolution) {
++            is DialResolution.Error -> {
++                val msg = msManager.formatErrorMessage(resolution)
++                Log.w("$TAG Multi-server dial rejected: $msg")
++                coreContext.postOnMainThread {
++                    Toast.makeText(applicationContext, msg, Toast.LENGTH_LONG).show()
++                    connection.failAndDestroy(DisconnectCause.ERROR, msg)
++                }
++                return connection
++            }
++            is DialResolution.Resolved -> {
++                effectiveTarget = resolution.toSipUri()
++                preferredDomain = resolution.domain
++                if (resolution.matchedCode != null) {
++                    val prefix = nativeManager.getOutgoingRedirectPrefix()
++                    val logNumber = "$prefix${resolution.matchedCode}${resolution.customer}"
++                    connection.setAddress("tel:$logNumber".toUri(), AndroidTelecomManager.PRESENTATION_ALLOWED)
++                    connection.setCallerDisplayName(logNumber, AndroidTelecomManager.PRESENTATION_ALLOWED)
++                }
++                Log.i("$TAG Multi-server resolved [$target] -> [$effectiveTarget]")
++            }
++            is DialResolution.Passthrough -> {
++                effectiveTarget = resolution.target
++                preferredDomain = null
++            }
++        }
++
+         coreContext.postOnCoreThread { core ->
+             if (!coreContext.isCoreAvailable() || core.defaultAccount == null) {
+                 Log.e("$TAG No Linphone SIP account configured for outgoing call")
+@@ -77,9 +112,9 @@ class LinphoneConnectionService : ConnectionService() {
+                 return@postOnCoreThread
+             }
+ 
+-            val address = core.interpretUrl(target, LinphoneUtils.applyInternationalPrefix())
++            val address = core.interpretUrl(effectiveTarget, LinphoneUtils.applyInternationalPrefix())
+             if (address == null) {
+-                Log.e("$TAG Failed to interpret outgoing target [$target]")
++                Log.e("$TAG Failed to interpret outgoing target [$effectiveTarget]")
+                 coreContext.postOnMainThread {
+                     connection.failAndDestroy(
+                         DisconnectCause.ERROR,
+@@ -100,7 +135,16 @@ class LinphoneConnectionService : ConnectionService() {
+                 return@postOnCoreThread
+             }
+ 
+-            coreContext.startAudioCall(address)
++            val matchingAccount = if (!preferredDomain.isNullOrEmpty()) {
++                core.accountList.find { it.params.domain.equals(preferredDomain, ignoreCase = true) }
++            } else {
++                null
++            }
++            coreContext.startAudioCall(
++                address = address,
++                localAddress = matchingAccount?.params?.identityAddress,
++                skipMultiServerTranslate = true
++            )
+             if (core.callsNb == 0) {
+                 Log.e("$TAG Failed to start SIP call (callsNb == 0)")
+                 coreContext.postOnMainThread {
+diff --git a/app/src/main/java/org/linphone/telecom/nativecall/MultiServerDialingManager.kt b/app/src/main/java/org/linphone/telecom/nativecall/MultiServerDialingManager.kt
+new file mode 100644
+index 0000000..54e503e
+--- /dev/null
++++ b/app/src/main/java/org/linphone/telecom/nativecall/MultiServerDialingManager.kt
+@@ -0,0 +1,238 @@
++package org.linphone.telecom.nativecall
++
++import android.content.Context
++import org.json.JSONArray
++import org.json.JSONObject
++import org.linphone.core.tools.Log
++import kotlin.math.pow
++
++data class ServerCodeEntry(
++    val code: String,
++    val domain: String
++)
++
++sealed class DialResolution {
++    data class Passthrough(val target: String) : DialResolution()
++    data class Resolved(
++        val customer: String,
++        val domain: String,
++        val matchedCode: String?
++    ) : DialResolution() {
++        fun toSipUri(): String = "sip:$customer@$domain"
++    }
++
++    data class Error(
++        val reason: ErrorReason,
++        val detail: String
++    ) : DialResolution()
++}
++
++enum class ErrorReason {
++    TOO_SHORT,
++    UNKNOWN_CODE,
++    INVALID_NUMBER
++}
++
++sealed class RemapResult {
++    data class Success(val newDigits: Int, val entries: List<ServerCodeEntry>) : RemapResult()
++    data class Failure(val message: String) : RemapResult()
++}
++
++class MultiServerDialingManager(context: Context) {
++    companion object {
++        private const val TAG = "[MultiServer]"
++        private const val PREFS_NAME = "multi_server_dialing_prefs"
++        private const val KEY_ENABLED = "multi_server_enabled"
++        private const val KEY_DIGITS = "server_code_digits"
++        private const val KEY_ENTRIES = "server_code_entries"
++
++        const val MIN_DIGITS = 1
++        const val MAX_DIGITS = 6
++        const val DEFAULT_DIGITS = 2
++    }
++
++    private val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
++
++    fun isMultiServerEnabled(): Boolean = prefs.getBoolean(KEY_ENABLED, false)
++
++    fun setMultiServerEnabled(enabled: Boolean) {
++        prefs.edit().putBoolean(KEY_ENABLED, enabled).apply()
++        Log.i("$TAG Multi-server dialing enabled=[$enabled]")
++    }
++
++    fun getServerCodeDigits(): Int =
++        prefs.getInt(KEY_DIGITS, DEFAULT_DIGITS).coerceIn(MIN_DIGITS, MAX_DIGITS)
++
++    fun getEntries(): List<ServerCodeEntry> {
++        val raw = prefs.getString(KEY_ENTRIES, "[]") ?: "[]"
++        val out = ArrayList<ServerCodeEntry>()
++        try {
++            val arr = JSONArray(raw)
++            for (i in 0 until arr.length()) {
++                val obj = arr.optJSONObject(i) ?: continue
++                val code = obj.optString("code", "").trim()
++                val domain = obj.optString("domain", "").trim()
++                if (code.isNotEmpty() && domain.isNotEmpty()) {
++                    out.add(ServerCodeEntry(code, domain))
++                }
++            }
++        } catch (e: Exception) {
++            Log.w("$TAG Failed to parse server code entries: $e")
++        }
++        return out.sortedBy { it.code }
++    }
++
++    private fun saveEntries(entries: List<ServerCodeEntry>, digits: Int) {
++        val arr = JSONArray()
++        for (e in entries.sortedBy { it.code }) {
++            arr.put(
++                JSONObject().apply {
++                    put("code", e.code)
++                    put("domain", e.domain)
++                }
++            )
++        }
++        prefs.edit()
++            .putInt(KEY_DIGITS, digits)
++            .putString(KEY_ENTRIES, arr.toString())
++            .apply()
++    }
++
++    fun remapDigitLength(newDigits: Int): RemapResult {
++        if (newDigits !in MIN_DIGITS..MAX_DIGITS) {
++            return RemapResult.Failure("服务器号位数必须在 $MIN_DIGITS–$MAX_DIGITS 之间")
++        }
++        val current = getEntries()
++        val maxVal = maxCodeValue(newDigits)
++        val remapped = ArrayList<ServerCodeEntry>(current.size)
++        val seen = HashSet<String>()
++        val offending = ArrayList<String>()
++
++        for (entry in current) {
++            val num = entry.code.toLongOrNull()
++            if (num == null || num < 0L || num > maxVal) {
++                offending.add(entry.code)
++                continue
++            }
++            val newCode = num.toString().padStart(newDigits, '0')
++            if (!seen.add(newCode)) {
++                return RemapResult.Failure("映射冲突：编号 ${entry.code} 与其他条目映射到同一编号 $newCode")
++            }
++            remapped.add(ServerCodeEntry(newCode, entry.domain))
++        }
++
++        if (offending.isNotEmpty()) {
++            return RemapResult.Failure(
++                "编号 ${offending.joinToString(", ")} 无法映射到 $newDigits 位（最大 ${maxVal}），请先修改或删除"
++            )
++        }
++
++        saveEntries(remapped, newDigits)
++        Log.i("$TAG Remapped ${remapped.size} entries to $newDigits digits")
++        return RemapResult.Success(newDigits, remapped.sortedBy { it.code })
++    }
++
++    fun upsertEntry(rawCode: String, rawDomain: String): RemapResult {
++        val digits = getServerCodeDigits()
++        val codeTrim = rawCode.trim()
++        if (codeTrim.isEmpty() || !codeTrim.all { it.isDigit() }) {
++            return RemapResult.Failure("服务器号必须为纯数字")
++        }
++        val num = codeTrim.toLongOrNull()
++            ?: return RemapResult.Failure("服务器号超出有效范围")
++        val maxVal = maxCodeValue(digits)
++        if (num < 0L || num > maxVal) {
++            return RemapResult.Failure("当前位数为 $digits 位，服务器号范围 0–$maxVal")
++        }
++        val normalizedCode = num.toString().padStart(digits, '0')
++
++        val domain = normalizeDomain(rawDomain)
++            ?: return RemapResult.Failure("请输入有效的 SIP 域名")
++
++        val list = getEntries().toMutableList()
++        val existingIdx = list.indexOfFirst { it.code == normalizedCode }
++        if (existingIdx >= 0) {
++            list[existingIdx] = ServerCodeEntry(normalizedCode, domain)
++        } else {
++            list.add(ServerCodeEntry(normalizedCode, domain))
++        }
++        saveEntries(list, digits)
++        return RemapResult.Success(digits, list.sortedBy { it.code })
++    }
++
++    fun removeEntry(code: String): List<ServerCodeEntry> {
++        val digits = getServerCodeDigits()
++        val list = getEntries().filterNot { it.code == code }
++        saveEntries(list, digits)
++        return list
++    }
++
++    fun resolveDialTarget(rawInput: String): DialResolution {
++        val trimmed = rawInput.trim()
++        if (!isMultiServerEnabled()) {
++            return DialResolution.Passthrough(trimmed)
++        }
++
++        // Direct SIP URI input: user@domain
++        val cleanUri = trimmed
++            .removePrefix("sips:")
++            .removePrefix("sip:")
++        if (cleanUri.contains('@')) {
++            val user = cleanUri.substringBefore('@').trim()
++            val domain = normalizeDomain(cleanUri.substringAfter('@').substringBefore(';'))
++            if (user.isNotEmpty() && domain != null) {
++                val matched = getEntries().firstOrNull { it.domain.equals(domain, ignoreCase = true) }?.code
++                return DialResolution.Resolved(user, domain, matched)
++            }
++            return DialResolution.Error(ErrorReason.INVALID_NUMBER, trimmed)
++        }
++
++        val normalized = trimmed
++            .removePrefix("tel:")
++            .replace(Regex("[\\s\\-()]"), "")
++        if (normalized.isEmpty() || !normalized.all { it.isDigit() }) {
++            return DialResolution.Error(ErrorReason.INVALID_NUMBER, trimmed)
++        }
++
++        val digits = getServerCodeDigits()
++        if (normalized.length <= digits) {
++            return DialResolution.Error(ErrorReason.TOO_SHORT, normalized)
++        }
++
++        val code = normalized.substring(0, digits)
++        val customer = normalized.substring(digits)
++        val entry = getEntries().firstOrNull { it.code == code }
++            ?: return DialResolution.Error(ErrorReason.UNKNOWN_CODE, code)
++
++        return DialResolution.Resolved(customer, entry.domain, code)
++    }
++
++    fun formatIncomingTelecomNumber(
++        remoteUser: String,
++        originDomain: String?,
++        redirectPrefix: String
++    ): String? {
++        if (!isMultiServerEnabled()) return null
++        val user = remoteUser.trim()
++        if (user.isEmpty() || !user.all { it.isDigit() }) return null
++        val domain = normalizeDomain(originDomain.orEmpty()) ?: return null
++        val entry = getEntries().firstOrNull { it.domain.equals(domain, ignoreCase = true) } ?: return null
++        return "$redirectPrefix${entry.code}$user"
++    }
++
++    fun formatErrorMessage(error: DialResolution.Error): String = when (error.reason) {
++        ErrorReason.TOO_SHORT -> "号码长度不足（多服务器模式需前 ${getServerCodeDigits()} 位服务器号 + 客户号）"
++        ErrorReason.UNKNOWN_CODE -> "未配置服务器号：${error.detail}"
++        ErrorReason.INVALID_NUMBER -> "无效的拨号目标：${error.detail}"
++    }
++
++    private fun normalizeDomain(raw: String): String? {
++        var d = raw.trim().lowercase()
++        d = d.removePrefix("sips:").removePrefix("sip:")
++        d = d.substringBefore(';').substringBefore('/')
++        d = d.trim()
++        return d.takeIf { it.isNotEmpty() && !it.contains(' ') }
++    }
++
++    private fun maxCodeValue(digits: Int): Long = 10.0.pow(digits.toDouble()).toLong() - 1L
++}
+diff --git a/app/src/main/java/org/linphone/telecom/nativecall/NativeDialerTelecomManager.kt b/app/src/main/java/org/linphone/telecom/nativecall/NativeDialerTelecomManager.kt
+index 22a2edb..a1761e6 100644
+--- a/app/src/main/java/org/linphone/telecom/nativecall/NativeDialerTelecomManager.kt
++++ b/app/src/main/java/org/linphone/telecom/nativecall/NativeDialerTelecomManager.kt
+@@ -66,6 +66,8 @@ class NativeDialerTelecomManager(private val context: Context) {
+ 
+     val edgeGestureOverlayManager = EdgeGestureOverlayManager(context, this)
+ 
++    val multiServerDialingManager = MultiServerDialingManager(context)
++
+     private val connections = ConcurrentHashMap<String, LinphoneTelecomConnection>()
+     private val allActiveConnections = CopyOnWriteArraySet<LinphoneTelecomConnection>()
+     private val managedCallIds = CopyOnWriteArraySet<String>()
+@@ -427,10 +429,25 @@ class NativeDialerTelecomManager(private val context: Context) {
+ 
+         val remote = call.remoteAddress
+         val username = remote.username.orEmpty()
+-        val incomingUri: Uri = if (username.isNotEmpty() && (username.startsWith("+") || username.isDigitsOnly())) {
+-            "tel:$username".toUri()
+-        } else {
+-            remote.asStringUriOnly().toUri()
++        val originDomain = call.remoteParams?.getCustomHeader("X-Origin-Domain")
++            ?.takeIf { it.isNotBlank() }
++            ?: remote.domain
++        val mappedIncoming = multiServerDialingManager.formatIncomingTelecomNumber(
++            remoteUser = username,
++            originDomain = originDomain,
++            redirectPrefix = getOutgoingRedirectPrefix()
++        )
++        val incomingUri: Uri = when {
++            mappedIncoming != null -> {
++                Log.i("$TAG Mapped incoming [$username@$originDomain] -> tel:$mappedIncoming")
++                "tel:$mappedIncoming".toUri()
++            }
++            username.isNotEmpty() && (username.startsWith("+") || username.isDigitsOnly()) -> {
++                "tel:$username".toUri()
++            }
++            else -> {
++                remote.asStringUriOnly().toUri()
++            }
+         }
+ 
+         val extras = Bundle().apply {
+diff --git a/app/src/main/java/org/linphone/ui/main/settings/fragment/SettingsFragment.kt b/app/src/main/java/org/linphone/ui/main/settings/fragment/SettingsFragment.kt
+index 9900b23..f3f3ecf 100644
+--- a/app/src/main/java/org/linphone/ui/main/settings/fragment/SettingsFragment.kt
++++ b/app/src/main/java/org/linphone/ui/main/settings/fragment/SettingsFragment.kt
+@@ -30,6 +30,8 @@ import android.view.View
+ import android.view.ViewGroup
+ import android.widget.AdapterView
+ import android.widget.ArrayAdapter
++import android.widget.LinearLayout
++import android.widget.TextView
+ import androidx.activity.result.contract.ActivityResultContracts
+ import androidx.annotation.UiThread
+ import androidx.core.widget.doAfterTextChanged
+@@ -43,6 +45,7 @@ import org.linphone.core.customdns.CustomDnsSettings
+ import org.linphone.core.customdns.DnsProtocol
+ import org.linphone.core.customdns.DnsProvider
+ import org.linphone.core.tools.Log
++import org.linphone.telecom.nativecall.RemapResult
+ import org.linphone.databinding.SettingsFragmentBinding
+ import org.linphone.ui.GenericActivity
+ import org.linphone.ui.main.fragment.GenericMainFragment
+@@ -245,6 +248,7 @@ class SettingsFragment : GenericMainFragment() {
+         }
+ 
+         setupCustomDnsSettings()
++        setupMultiServerDialingSettings()
+ 
+         binding.setAdvancedCallSettingsClickListener {
+             if (findNavController().currentDestination?.id == R.id.settingsFragment) {
+@@ -491,6 +495,139 @@ class SettingsFragment : GenericMainFragment() {
+         dialog.show()
+     }
+ 
++    private fun setupMultiServerDialingSettings() {
++        val calls = binding.callsSettings
++        val msManager = coreContext.nativeDialerTelecomManager.multiServerDialingManager
++
++        val modeLabels = listOf(
++            getString(R.string.settings_multi_server_mode_single),
++            getString(R.string.settings_multi_server_mode_multi)
++        )
++        val modeAdapter = ArrayAdapter(
++            requireContext(),
++            R.layout.drop_down_item,
++            modeLabels
++        )
++        modeAdapter.setDropDownViewResource(R.layout.generic_dropdown_cell)
++        calls.multiServerModeSpinner.adapter = modeAdapter
++
++        val syncVisibility = {
++            calls.multiServerConfigContainer.visibility =
++                if (msManager.isMultiServerEnabled()) View.VISIBLE else View.GONE
++        }
++
++        fun refreshList() {
++            val container = calls.multiServerListContainer
++            container.removeAllViews()
++            val entries = msManager.getEntries()
++            if (entries.isEmpty()) {
++                val emptyTv = TextView(requireContext()).apply {
++                    text = getString(R.string.settings_multi_server_empty)
++                    textSize = 12f
++                    setPadding(8, 10, 8, 10)
++                }
++                container.addView(emptyTv)
++            } else {
++                for (entry in entries) {
++                    val row = LinearLayout(requireContext()).apply {
++                        orientation = LinearLayout.HORIZONTAL
++                        setPadding(8, 10, 8, 10)
++                    }
++                    val labelTv = TextView(requireContext()).apply {
++                        text = "${entry.code}  →  ${entry.domain}"
++                        textSize = 13f
++                        layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
++                        setOnClickListener {
++                            calls.multiServerAddCodeInput.setText(entry.code)
++                            calls.multiServerAddDomainInput.setText(entry.domain)
++                        }
++                    }
++                    val delTv = TextView(requireContext()).apply {
++                        text = getString(R.string.settings_multi_server_delete)
++                        textSize = 12f
++                        setPadding(16, 4, 8, 4)
++                        setTextColor(0xFFD32F2F.toInt())
++                        setOnClickListener {
++                            msManager.removeEntry(entry.code)
++                            refreshList()
++                        }
++                    }
++                    row.addView(labelTv)
++                    row.addView(delTv)
++                    container.addView(row)
++                }
++            }
++        }
++
++        calls.multiServerModeSpinner.setSelection(if (msManager.isMultiServerEnabled()) 1 else 0, false)
++        calls.multiServerDigitsInput.setText(msManager.getServerCodeDigits().toString())
++        syncVisibility()
++        refreshList()
++
++        calls.multiServerModeSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
++            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
++                val enableMulti = position == 1
++                if (enableMulti != msManager.isMultiServerEnabled()) {
++                    msManager.setMultiServerEnabled(enableMulti)
++                    syncVisibility()
++                }
++            }
++
++            override fun onNothingSelected(parent: AdapterView<*>?) {}
++        }
++
++        calls.multiServerUpdateDigitsButton.setOnClickListener {
++            val rawDigits = calls.multiServerDigitsInput.text?.toString()?.trim().orEmpty()
++            val newDigits = rawDigits.toIntOrNull()
++            if (newDigits == null) {
++                (requireActivity() as GenericActivity).showRedToast(
++                    "请输入有效数字（1–6）",
++                    R.drawable.warning_circle
++                )
++                return@setOnClickListener
++            }
++            when (val res = msManager.remapDigitLength(newDigits)) {
++                is RemapResult.Success -> {
++                    calls.multiServerDigitsInput.setText(res.newDigits.toString())
++                    refreshList()
++                    (requireActivity() as GenericActivity).showGreenToast(
++                        getString(R.string.settings_multi_server_digits_updated, res.newDigits),
++                        R.drawable.check
++                    )
++                }
++                is RemapResult.Failure -> {
++                    calls.multiServerDigitsInput.setText(msManager.getServerCodeDigits().toString())
++                    (requireActivity() as GenericActivity).showRedToast(
++                        res.message,
++                        R.drawable.warning_circle
++                    )
++                }
++            }
++        }
++
++        calls.multiServerAddButton.setOnClickListener {
++            val rawCode = calls.multiServerAddCodeInput.text?.toString().orEmpty()
++            val rawDomain = calls.multiServerAddDomainInput.text?.toString().orEmpty()
++            when (val res = msManager.upsertEntry(rawCode, rawDomain)) {
++                is RemapResult.Success -> {
++                    calls.multiServerAddCodeInput.setText("")
++                    calls.multiServerAddDomainInput.setText("")
++                    refreshList()
++                    (requireActivity() as GenericActivity).showGreenToast(
++                        getString(R.string.settings_multi_server_entry_saved, rawCode.trim(), rawDomain.trim()),
++                        R.drawable.check
++                    )
++                }
++                is RemapResult.Failure -> {
++                    (requireActivity() as GenericActivity).showRedToast(
++                        res.message,
++                        R.drawable.warning_circle
++                    )
++                }
++            }
++        }
++    }
++
+     private fun setupCustomDnsSettings() {
+         val net = binding.networkSettings
+         val dnsManager = coreContext.customDnsProxyManager
+diff --git a/app/src/main/res/layout/settings_calls.xml b/app/src/main/res/layout/settings_calls.xml
+index 250ad1f..4ce47b7 100644
+--- a/app/src/main/res/layout/settings_calls.xml
++++ b/app/src/main/res/layout/settings_calls.xml
+@@ -328,6 +328,177 @@
+             app:layout_constraintStart_toStartOf="@id/native_dialer_prefix_label"
+             app:layout_constraintTop_toBottomOf="@id/native_dialer_prefix_label" />
+ 
++        <androidx.appcompat.widget.AppCompatTextView
++            android:id="@+id/multi_server_mode_label"
++            style="@style/settings_title_padding_style"
++            android:layout_width="0dp"
++            android:layout_height="wrap_content"
++            android:layout_marginStart="16dp"
++            android:layout_marginTop="20dp"
++            android:layout_marginEnd="16dp"
++            android:labelFor="@id/multi_server_mode_spinner"
++            android:text="@string/settings_multi_server_mode_title"
++            app:layout_constraintEnd_toEndOf="parent"
++            app:layout_constraintStart_toStartOf="parent"
++            app:layout_constraintTop_toBottomOf="@id/native_dialer_prefix_input" />
++
++        <androidx.appcompat.widget.AppCompatSpinner
++            android:id="@+id/multi_server_mode_spinner"
++            style="@style/default_text_style"
++            android:layout_width="0dp"
++            android:layout_height="50dp"
++            android:layout_marginStart="16dp"
++            android:layout_marginEnd="16dp"
++            android:background="@drawable/edit_text_background"
++            android:dropDownVerticalOffset="2dp"
++            android:gravity="center_vertical"
++            android:overlapAnchor="false"
++            android:paddingStart="20dp"
++            android:paddingEnd="40dp"
++            android:popupBackground="@drawable/shape_squircle_white_background"
++            android:spinnerMode="dropdown"
++            android:textColor="@color/gray_main2_600"
++            android:textSize="14sp"
++            app:layout_constraintEnd_toEndOf="parent"
++            app:layout_constraintStart_toStartOf="parent"
++            app:layout_constraintTop_toBottomOf="@id/multi_server_mode_label" />
++
++        <ImageView
++            android:id="@+id/multi_server_mode_caret"
++            android:layout_width="wrap_content"
++            android:layout_height="wrap_content"
++            android:layout_marginEnd="16dp"
++            android:contentDescription="@null"
++            android:src="@drawable/caret_down"
++            app:layout_constraintBottom_toBottomOf="@id/multi_server_mode_spinner"
++            app:layout_constraintEnd_toEndOf="@id/multi_server_mode_spinner"
++            app:layout_constraintTop_toTopOf="@id/multi_server_mode_spinner"
++            app:tint="?attr/color_main2_600" />
++
++        <LinearLayout
++            android:id="@+id/multi_server_config_container"
++            android:layout_width="0dp"
++            android:layout_height="wrap_content"
++            android:layout_marginStart="16dp"
++            android:layout_marginTop="12dp"
++            android:layout_marginEnd="16dp"
++            android:orientation="vertical"
++            android:visibility="gone"
++            app:layout_constraintEnd_toEndOf="parent"
++            app:layout_constraintStart_toStartOf="parent"
++            app:layout_constraintTop_toBottomOf="@id/multi_server_mode_spinner">
++
++            <androidx.appcompat.widget.AppCompatTextView
++                style="@style/settings_title_padding_style"
++                android:layout_width="wrap_content"
++                android:layout_height="wrap_content"
++                android:text="@string/settings_multi_server_digits_title" />
++
++            <LinearLayout
++                android:layout_width="match_parent"
++                android:layout_height="wrap_content"
++                android:gravity="center_vertical"
++                android:orientation="horizontal">
++
++                <androidx.appcompat.widget.AppCompatEditText
++                    android:id="@+id/multi_server_digits_input"
++                    style="@style/default_text_style"
++                    android:layout_width="0dp"
++                    android:layout_height="44dp"
++                    android:layout_marginEnd="8dp"
++                    android:layout_weight="1"
++                    android:background="@drawable/edit_text_background"
++                    android:inputType="number"
++                    android:maxLines="1"
++                    android:paddingStart="16dp"
++                    android:paddingEnd="16dp"
++                    android:textSize="14sp" />
++
++                <androidx.appcompat.widget.AppCompatTextView
++                    android:id="@+id/multi_server_update_digits_button"
++                    style="@style/secondary_dialog_button_label_style"
++                    android:layout_width="wrap_content"
++                    android:layout_height="38dp"
++                    android:background="@drawable/secondary_button_background"
++                    android:gravity="center"
++                    android:includeFontPadding="false"
++                    android:maxLines="1"
++                    android:paddingStart="14dp"
++                    android:paddingTop="0dp"
++                    android:paddingEnd="14dp"
++                    android:paddingBottom="0dp"
++                    android:text="@string/settings_multi_server_update_digits"
++                    android:textSize="13sp" />
++            </LinearLayout>
++
++            <androidx.appcompat.widget.AppCompatTextView
++                style="@style/settings_title_padding_style"
++                android:layout_width="wrap_content"
++                android:layout_height="wrap_content"
++                android:layout_marginTop="12dp"
++                android:text="@string/settings_multi_server_mapping_title" />
++
++            <LinearLayout
++                android:layout_width="match_parent"
++                android:layout_height="wrap_content"
++                android:gravity="center_vertical"
++                android:orientation="horizontal">
++
++                <androidx.appcompat.widget.AppCompatEditText
++                    android:id="@+id/multi_server_add_code_input"
++                    style="@style/default_text_style"
++                    android:layout_width="0dp"
++                    android:layout_height="44dp"
++                    android:layout_marginEnd="6dp"
++                    android:layout_weight="0.32"
++                    android:background="@drawable/edit_text_background"
++                    android:hint="@string/settings_multi_server_code_hint"
++                    android:inputType="number"
++                    android:maxLines="1"
++                    android:paddingStart="10dp"
++                    android:paddingEnd="10dp"
++                    android:textSize="13sp" />
++
++                <androidx.appcompat.widget.AppCompatEditText
++                    android:id="@+id/multi_server_add_domain_input"
++                    style="@style/default_text_style"
++                    android:layout_width="0dp"
++                    android:layout_height="44dp"
++                    android:layout_marginEnd="6dp"
++                    android:layout_weight="0.68"
++                    android:background="@drawable/edit_text_background"
++                    android:hint="@string/settings_multi_server_domain_hint"
++                    android:inputType="textUri|textNoSuggestions"
++                    android:maxLines="1"
++                    android:paddingStart="10dp"
++                    android:paddingEnd="10dp"
++                    android:textSize="13sp" />
++
++                <androidx.appcompat.widget.AppCompatTextView
++                    android:id="@+id/multi_server_add_button"
++                    style="@style/primary_dialog_button_label_style"
++                    android:layout_width="wrap_content"
++                    android:layout_height="38dp"
++                    android:background="@drawable/primary_button_background"
++                    android:gravity="center"
++                    android:includeFontPadding="false"
++                    android:maxLines="1"
++                    android:paddingStart="14dp"
++                    android:paddingTop="0dp"
++                    android:paddingEnd="14dp"
++                    android:paddingBottom="0dp"
++                    android:text="@string/settings_multi_server_add"
++                    android:textSize="13sp" />
++            </LinearLayout>
++
++            <LinearLayout
++                android:id="@+id/multi_server_list_container"
++                android:layout_width="match_parent"
++                android:layout_height="wrap_content"
++                android:layout_marginTop="8dp"
++                android:orientation="vertical" />
++        </LinearLayout>
++
+         <androidx.appcompat.widget.AppCompatTextView
+             android:id="@+id/overlay_record_permission"
+             style="@style/settings_title_style"
+@@ -345,7 +516,7 @@
+             app:layout_constraintEnd_toEndOf="parent"
+             app:layout_constraintHorizontal_bias="0.0"
+             app:layout_constraintStart_toStartOf="parent"
+-            app:layout_constraintTop_toBottomOf="@id/native_dialer_prefix_input" />
++            app:layout_constraintTop_toBottomOf="@id/multi_server_config_container" />
+ 
+         <androidx.appcompat.widget.AppCompatTextView
+             style="@style/settings_title_style"
+diff --git a/app/src/main/res/values-zh-rCN/strings_multi_server.xml b/app/src/main/res/values-zh-rCN/strings_multi_server.xml
+new file mode 100644
+index 0000000..7107b2d
+--- /dev/null
++++ b/app/src/main/res/values-zh-rCN/strings_multi_server.xml
+@@ -0,0 +1,16 @@
++<?xml version="1.0" encoding="utf-8"?>
++<resources>
++    <string name="settings_multi_server_mode_title">拨号服务器模式</string>
++    <string name="settings_multi_server_mode_single">单服务器模式</string>
++    <string name="settings_multi_server_mode_multi">多服务器模式</string>
++    <string name="settings_multi_server_digits_title">服务器号位数（1–6）</string>
++    <string name="settings_multi_server_update_digits">更新位数</string>
++    <string name="settings_multi_server_mapping_title">服务器号 ↔ SIP 域名映射</string>
++    <string name="settings_multi_server_code_hint">编号（如 01）</string>
++    <string name="settings_multi_server_domain_hint">SIP 域名（如 sip.a.example.com）</string>
++    <string name="settings_multi_server_add">保存</string>
++    <string name="settings_multi_server_empty">尚未配置服务器映射</string>
++    <string name="settings_multi_server_digits_updated">已映射为 %d 位（若通讯录存有旧格式号码请同步修改）</string>
++    <string name="settings_multi_server_entry_saved">已保存映射 %s → %s</string>
++    <string name="settings_multi_server_delete">删除</string>
++</resources>
+diff --git a/app/src/main/res/values/strings_multi_server.xml b/app/src/main/res/values/strings_multi_server.xml
+new file mode 100644
+index 0000000..4514d8e
+--- /dev/null
++++ b/app/src/main/res/values/strings_multi_server.xml
+@@ -0,0 +1,16 @@
++<?xml version="1.0" encoding="utf-8"?>
++<resources>
++    <string name="settings_multi_server_mode_title">Dialing server mode</string>
++    <string name="settings_multi_server_mode_single">Single server mode</string>
++    <string name="settings_multi_server_mode_multi">Multi-server mode</string>
++    <string name="settings_multi_server_digits_title">Server code digits (1–6)</string>
++    <string name="settings_multi_server_update_digits">Update digits</string>
++    <string name="settings_multi_server_mapping_title">Server code to SIP domain mapping</string>
++    <string name="settings_multi_server_code_hint">Code (e.g. 01)</string>
++    <string name="settings_multi_server_domain_hint">SIP domain (e.g. sip.a.example.com)</string>
++    <string name="settings_multi_server_add">Save</string>
++    <string name="settings_multi_server_empty">No server mappings configured</string>
++    <string name="settings_multi_server_digits_updated">Updated server codes to %d digits (update contacts if saved with old format)</string>
++    <string name="settings_multi_server_entry_saved">Saved mapping %s → %s</string>
++    <string name="settings_multi_server_delete">Delete</string>
++</resources>
