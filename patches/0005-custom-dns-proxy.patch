@@ -551,7 +551,7 @@ index 0000000..91793e3
 +        val port = listenPort
 +        if (current.protocol == DnsProtocol.SYSTEM || port <= 0) {
 +            try {
-+                core.setDnsServersApp(null)
++                core.setDnsServersApp(emptyArray())
 +                Log.i("$TAG Using system default DNS servers")
 +            } catch (e: Exception) {
 +                Log.e("$TAG Failed to reset dnsServersApp: $e")
