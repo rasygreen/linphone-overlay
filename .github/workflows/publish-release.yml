@@ -1,0 +1,90 @@
+name: Publish Release from CI Artifact
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: "Workflow run ID containing the built APK artifact"
+        required: true
+        type: string
+      tag:
+        description: "Release tag name (e.g. v6.2.12-overlay.1)"
+        required: true
+        type: string
+      target:
+        description: "Git commit SHA or branch to tag"
+        required: false
+        default: "main"
+        type: string
+      title:
+        description: "Release title"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download artifact inside GitHub datacenter
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.run_id }}
+        run: |
+          set -euo pipefail
+          mkdir -p out release
+          gh run download "$RUN_ID" -R "$GITHUB_REPOSITORY" -D out
+          APK_SRC=$(find out -name "*.apk" -type f | head -n 1)
+          if [ -z "$APK_SRC" ]; then
+            echo "::error::No APK found in artifact for run $RUN_ID"
+            exit 1
+          fi
+          APK_NAME=$(basename "$APK_SRC")
+          cp "$APK_SRC" "release/$APK_NAME"
+          (cd release && sha256sum "$APK_NAME" > SHA256SUMS)
+          echo "APK_NAME=$APK_NAME" >> "$GITHUB_ENV"
+          echo "APK_SHA256=$(awk '{print $1}' release/SHA256SUMS)" >> "$GITHUB_ENV"
+          ls -lh release/
+          cat release/SHA256SUMS
+
+      - name: Create and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          TARGET: ${{ inputs.target }}
+          TITLE: ${{ inputs.title }}
+          RUN_ID: ${{ inputs.run_id }}
+        run: |
+          set -euo pipefail
+          REL_TITLE="${TITLE:-Linphone Android 6.2.12 Overlay ($TAG)}"
+          cat > notes.md <<EOF
+          基于官方 **Linphone Android \`6.2.12\`**（SDK \`5.5.53\`）构建，包含以下 6 个增强补丁：
+
+          - **\`0001-native-dialer-telecom.patch\`**：系统拨号盘 / Android Telecom 原生通话集成、呼出重定向角色、右边缘 L 手势与自定义前缀拨号
+          - **\`0002-floating-call-recording-overlay.patch\`**：通话中悬浮窗一键录音按钮
+          - **\`0003-keepalive-watchdog.patch\`**：\`AlarmManager\` + \`JobScheduler\` 后台保活看门狗
+          - **\`0004-direct-p2p-mux-and-resilience.patch\`**：本地回环 P2P 复用与并行直连打洞、弱网/切网（Wi-Fi ↔ 4G）无感切换与认证挂断同步
+          - **\`0005-custom-dns-proxy.patch\`**：自定义 DNS 代理（系统默认 / UDP / TCP / DoT / DoH），DoH 基于 Cronet 原生支持 HTTP/3（QUIC）并自动回退 H2，内置 AliDNS / DNSPod / Mozilla Cloudflare / Cloudflare / Google / Quad9，支持故障容灾与国内回退开关
+          - **\`0006-multi-server-dialing.patch\`**：单/多服务器拨号模式、可变服务器号位数（原子映射与超限校验）、映射表管理与来电/通话记录一键回拨闭环
+
+          ### 安装提示
+          - 覆盖安装：\`adb install -r $APK_NAME\`
+          - 小米 HyperOS / MIUI 设备**请勿**添加 \`-g\` 参数，也不要执行 \`pm grant RECORD_AUDIO\`。
+
+          ### 校验信息
+          - SHA-256：\`$APK_SHA256\`
+          - 对应提交：\`$TARGET\`（CI run \`$RUN_ID\`）
+          EOF
+          sed -i 's/^          //' notes.md
+          gh release create "$TAG" \
+            -R "$GITHUB_REPOSITORY" \
+            --target "$TARGET" \
+            --title "$REL_TITLE" \
+            --notes-file notes.md \
+            "release/$APK_NAME" \
+            "release/SHA256SUMS"
+          gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json tagName,url,isDraft,assets
