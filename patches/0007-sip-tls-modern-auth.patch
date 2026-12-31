@@ -1,0 +1,905 @@
+diff --git a/app/src/main/java/org/linphone/core/sipauth/SipTlsAuthClient.kt b/app/src/main/java/org/linphone/core/sipauth/SipTlsAuthClient.kt
+new file mode 100644
+index 0000000..58b39cb
+--- /dev/null
++++ b/app/src/main/java/org/linphone/core/sipauth/SipTlsAuthClient.kt
+@@ -0,0 +1,417 @@
++/*
++ * SIP-TLS Modern Auth Client (Argon2id + TOTP 2FA + auto SIP key rotation)
++ * Sends compact JSON payloads inside RFC 3428 SIP MESSAGE over TLS to sip:__auth__@<domain>,
++ * reusing _sips._tcp SRV records (IPv6 first, IPv4 fallback) and the app's CustomDnsProxyManager
++ * when active.
++ */
++package org.linphone.core.sipauth
++
++import java.io.ByteArrayOutputStream
++import java.io.DataInputStream
++import java.io.DataOutputStream
++import java.io.EOFException
++import java.net.DatagramPacket
++import java.net.DatagramSocket
++import java.net.InetAddress
++import java.net.InetSocketAddress
++import java.net.Socket
++import java.nio.charset.StandardCharsets
++import java.util.UUID
++import javax.net.ssl.HttpsURLConnection
++import javax.net.ssl.SNIHostName
++import javax.net.ssl.SSLHandshakeException
++import javax.net.ssl.SSLParameters
++import javax.net.ssl.SSLSocket
++import javax.net.ssl.SSLSocketFactory
++import org.json.JSONObject
++import org.linphone.LinphoneApplication.Companion.coreContext
++import org.linphone.core.tools.Log
++
++data class SipAuthResponse(
++    val ok: Boolean,
++    val sipStatus: Int,
++    val error: String = "",
++    val totpRequired: Boolean = false,
++    val retryAfter: Int = 0,
++    val sipUser: String = "",
++    val sipDomain: String = "",
++    val sipSecret: String = "",
++    val totpEnabled: Boolean = false,
++    val totpSecret: String = "",
++    val otpauthUri: String = "",
++    val sipRotatedAt: String = ""
++)
++
++data class SrvTarget(
++    val priority: Int,
++    val weight: Int,
++    val port: Int,
++    val host: String
++)
++
++object SipTlsAuthClient {
++    private const val TAG = "[SIP-TLS Auth]"
++    private const val CONNECT_TIMEOUT_MS = 5000
++    private const val READ_TIMEOUT_MS = 8000
++    private const val DNS_TIMEOUT_MS = 3500
++    private const val TYPE_SRV = 33
++    private const val CLASS_IN = 1
++
++    fun login(domain: String, user: String, password: String, totp: String = ""): SipAuthResponse {
++        val body = JSONObject().apply {
++            put("action", "login")
++            put("user", user.trim())
++            put("password", password)
++            if (totp.isNotBlank()) put("totp", totp.trim())
++        }
++        return sendRequest(domain.trim(), body)
++    }
++
++    fun accountInfo(domain: String, user: String, password: String, totp: String = ""): SipAuthResponse {
++        val body = JSONObject().apply {
++            put("action", "account_info")
++            put("user", user.trim())
++            put("password", password)
++            if (totp.isNotBlank()) put("totp", totp.trim())
++        }
++        return sendRequest(domain.trim(), body)
++    }
++
++    fun changePassword(
++        domain: String,
++        user: String,
++        oldPassword: String,
++        newPassword: String,
++        totp: String = ""
++    ): SipAuthResponse {
++        val body = JSONObject().apply {
++            put("action", "change_password")
++            put("user", user.trim())
++            put("old_password", oldPassword)
++            put("new_password", newPassword)
++            if (totp.isNotBlank()) put("totp", totp.trim())
++        }
++        return sendRequest(domain.trim(), body)
++    }
++
++    fun rotateSipKey(domain: String, user: String, password: String, totp: String = ""): SipAuthResponse {
++        val body = JSONObject().apply {
++            put("action", "rotate_sip_key")
++            put("user", user.trim())
++            put("password", password)
++            if (totp.isNotBlank()) put("totp", totp.trim())
++        }
++        return sendRequest(domain.trim(), body)
++    }
++
++    fun setupTotp(domain: String, user: String, password: String): SipAuthResponse {
++        val body = JSONObject().apply {
++            put("action", "totp_setup")
++            put("user", user.trim())
++            put("password", password)
++        }
++        return sendRequest(domain.trim(), body)
++    }
++
++    fun confirmTotp(domain: String, user: String, password: String, totp: String): SipAuthResponse {
++        val body = JSONObject().apply {
++            put("action", "totp_confirm")
++            put("user", user.trim())
++            put("password", password)
++            put("totp", totp.trim())
++        }
++        return sendRequest(domain.trim(), body)
++    }
++
++    fun disableTotp(domain: String, user: String, password: String, totp: String): SipAuthResponse {
++        val body = JSONObject().apply {
++            put("action", "totp_disable")
++            put("user", user.trim())
++            put("password", password)
++            put("totp", totp.trim())
++        }
++        return sendRequest(domain.trim(), body)
++    }
++
++    private fun sendRequest(rawDomain: String, payload: JSONObject): SipAuthResponse {
++        val cleanDomain = rawDomain
++            .removePrefix("sip:")
++            .removePrefix("sips:")
++            .substringBefore(";")
++            .trim()
++        val explicitPort = if (cleanDomain.contains(":") && !cleanDomain.startsWith("[")) {
++            cleanDomain.substringAfterLast(":").toIntOrNull()
++        } else {
++            null
++        }
++        val domain = if (explicitPort != null) cleanDomain.substringBeforeLast(":") else cleanDomain
++        if (domain.isBlank()) {
++            return SipAuthResponse(ok = false, sipStatus = 0, error = "域名不能为空")
++        }
++
++        val targets = if (explicitPort != null) {
++            listOf(SrvTarget(0, 0, explicitPort, domain))
++        } else {
++            resolveSrvTargets(domain).ifEmpty { listOf(SrvTarget(100, 0, 5061, domain)) }
++        }
++
++        val jsonBytes = payload.toString().toByteArray(StandardCharsets.UTF_8)
++        var lastErr = "无法连接服务器"
++
++        for (target in targets) {
++            try {
++                Log.i("$TAG Connecting to ${target.host}:${target.port} for domain [$domain]")
++                return sendOverTls(domain, target.host, target.port, jsonBytes)
++            } catch (e: SSLHandshakeException) {
++                lastErr = "TLS 证书校验失败: ${e.message}"
++                Log.e("$TAG $lastErr")
++            } catch (e: Exception) {
++                lastErr = "连接 ${target.host}:${target.port} 失败: ${e.message}"
++                Log.w("$TAG $lastErr")
++            }
++        }
++        return SipAuthResponse(ok = false, sipStatus = 0, error = lastErr)
++    }
++
++    private fun sendOverTls(
++        domain: String,
++        connectHost: String,
++        port: Int,
++        bodyBytes: ByteArray
++    ): SipAuthResponse {
++        val rawSocket = Socket()
++        rawSocket.connect(InetSocketAddress(connectHost, port), CONNECT_TIMEOUT_MS)
++        rawSocket.soTimeout = READ_TIMEOUT_MS
++
++        val factory = SSLSocketFactory.getDefault() as SSLSocketFactory
++        val ssl = factory.createSocket(rawSocket, domain, port, true) as SSLSocket
++        try {
++            val params = ssl.sslParameters ?: SSLParameters()
++            if (!isIpLiteral(domain)) {
++                params.serverNames = listOf(SNIHostName(domain))
++            }
++            ssl.sslParameters = params
++            ssl.startHandshake()
++
++            val verifier = HttpsURLConnection.getDefaultHostnameVerifier()
++            if (!verifier.verify(domain, ssl.session)) {
++                throw SSLHandshakeException("hostname mismatch for $domain")
++            }
++
++            val callId = UUID.randomUUID().toString().replace("-", "")
++            val branch = "z9hG4bK${UUID.randomUUID().toString().replace("-", "").take(16)}"
++            val tag = UUID.randomUUID().toString().replace("-", "").take(10)
++            val req = buildString {
++                append("MESSAGE sip:__auth__@$domain SIP/2.0\r\n")
++                append("Via: SIP/2.0/TLS 127.0.0.1:5061;rport;branch=$branch\r\n")
++                append("Max-Forwards: 70\r\n")
++                append("From: <sip:__auth__@$domain>;tag=$tag\r\n")
++                append("To: <sip:__auth__@$domain>\r\n")
++                append("Call-ID: $callId@$domain\r\n")
++                append("CSeq: 1 MESSAGE\r\n")
++                append("User-Agent: LinphoneAndroid-SipTlsAuth/1.0\r\n")
++                append("Content-Type: application/json\r\n")
++                append("Content-Length: ${bodyBytes.size}\r\n")
++                append("\r\n")
++            }.toByteArray(StandardCharsets.UTF_8)
++
++            val out = ssl.getOutputStream()
++            out.write(req)
++            out.write(bodyBytes)
++            out.flush()
++
++            return readSipResponse(DataInputStream(ssl.getInputStream()))
++        } finally {
++            try {
++                ssl.close()
++            } catch (_: Exception) {
++            }
++        }
++    }
++
++    private fun readSipResponse(input: DataInputStream): SipAuthResponse {
++        val headerBuf = ByteArrayOutputStream()
++        var state = 0
++        while (headerBuf.size() < 16384) {
++            val b = input.read()
++            if (b < 0) throw EOFException("connection closed before SIP headers completed")
++            headerBuf.write(b)
++            state = when {
++                state == 0 && b == '\r'.code -> 1
++                state == 1 && b == '\n'.code -> 2
++                state == 2 && b == '\r'.code -> 3
++                state == 3 && b == '\n'.code -> 4
++                b == '\r'.code -> 1
++                else -> 0
++            }
++            if (state == 4) break
++        }
++        val headerText = headerBuf.toString(StandardCharsets.UTF_8.name())
++        val lines = headerText.split("\r\n")
++        val statusLine = lines.firstOrNull().orEmpty()
++        val parts = statusLine.split(" ")
++        val statusCode = parts.getOrNull(1)?.toIntOrNull() ?: 0
++
++        var contentLength = 0
++        for (line in lines.drop(1)) {
++            val idx = line.indexOf(':')
++            if (idx <= 0) continue
++            val name = line.substring(0, idx).trim().lowercase()
++            if (name == "content-length" || name == "l") {
++                contentLength = line.substring(idx + 1).trim().toIntOrNull() ?: 0
++            }
++        }
++
++        val bodyBytes = if (contentLength in 1..16384) {
++            val buf = ByteArray(contentLength)
++            input.readFully(buf)
++            buf
++        } else {
++            ByteArray(0)
++        }
++        val bodyStr = String(bodyBytes, StandardCharsets.UTF_8).trim()
++        if (bodyStr.isEmpty()) {
++            return SipAuthResponse(
++                ok = statusCode in 200..299,
++                sipStatus = statusCode,
++                error = if (statusCode in 200..299) "" else "HTTP/SIP $statusCode"
++            )
++        }
++        return try {
++            val json = JSONObject(bodyStr)
++            SipAuthResponse(
++                ok = json.optBoolean("ok", statusCode in 200..299),
++                sipStatus = statusCode,
++                error = json.optString("error", ""),
++                totpRequired = json.optBoolean("totp_required", false),
++                retryAfter = json.optInt("retry_after", 0),
++                sipUser = json.optString("sip_user", ""),
++                sipDomain = json.optString("sip_domain", ""),
++                sipSecret = json.optString("sip_secret", ""),
++                totpEnabled = json.optBoolean("totp_enabled", false),
++                totpSecret = json.optString("secret", ""),
++                otpauthUri = json.optString("otpauth_uri", ""),
++                sipRotatedAt = json.optString("sip_rotated_at", "")
++            )
++        } catch (_: Exception) {
++            SipAuthResponse(ok = false, sipStatus = statusCode, error = "响应格式无效 ($statusCode)")
++        }
++    }
++
++    private fun isIpLiteral(host: String): Boolean {
++        return host.contains(":") || host.matches(Regex("""^\d{1,3}(\.\d{1,3}){3}$"""))
++    }
++
++    private fun resolveSrvTargets(domain: String): List<SrvTarget> {
++        val qname = "_sips._tcp.$domain"
++        val localDnsAddr = try {
++            coreContext.customDnsProxyManager.getActiveListenAddress()
++        } catch (_: Exception) {
++            null
++        }
++        val dnsPort = localDnsAddr?.substringAfterLast(":")?.toIntOrNull()
++        if (dnsPort != null && dnsPort > 0) {
++            val viaProxy = querySrvUdp(InetAddress.getByName("127.0.0.1"), dnsPort, qname)
++            if (viaProxy.isNotEmpty()) {
++                return viaProxy.sortedWith(compareBy({ it.priority }, { -it.weight }))
++            }
++        }
++        return emptyList()
++    }
++
++    private fun querySrvUdp(server: InetAddress, port: Int, qname: String): List<SrvTarget> {
++        return try {
++            val query = buildDnsQuery(qname, TYPE_SRV)
++            DatagramSocket().use { sock ->
++                sock.soTimeout = DNS_TIMEOUT_MS
++                sock.send(DatagramPacket(query, query.size, server, port))
++                val respBuf = ByteArray(2048)
++                val pkt = DatagramPacket(respBuf, respBuf.size)
++                sock.receive(pkt)
++                parseSrvResponse(respBuf, pkt.length)
++            }
++        } catch (e: Exception) {
++            Log.w("$TAG SRV lookup via $server:$port failed: ${e.message}")
++            emptyList()
++        }
++    }
++
++    private fun buildDnsQuery(qname: String, qtype: Int): ByteArray {
++        val bos = ByteArrayOutputStream()
++        val dos = DataOutputStream(bos)
++        dos.writeShort((Math.random() * 65535).toInt())
++        dos.writeShort(0x0100) // RD=1
++        dos.writeShort(1) // QDCOUNT
++        dos.writeShort(0) // ANCOUNT
++        dos.writeShort(0) // NSCOUNT
++        dos.writeShort(0) // ARCOUNT
++        for (label in qname.trimEnd('.').split('.')) {
++            val bytes = label.toByteArray(StandardCharsets.UTF_8)
++            dos.writeByte(bytes.size)
++            dos.write(bytes)
++        }
++        dos.writeByte(0)
++        dos.writeShort(qtype)
++        dos.writeShort(CLASS_IN)
++        return bos.toByteArray()
++    }
++
++    private fun readDnsName(buf: ByteArray, len: Int, startOffset: Int): Pair<String, Int> {
++        var pos = startOffset
++        var endPos = -1
++        val parts = mutableListOf<String>()
++        var jumps = 0
++        while (pos < len && jumps < 16) {
++            val b = buf[pos].toInt() and 0xFF
++            if (b == 0) {
++                if (endPos < 0) endPos = pos + 1
++                break
++            }
++            if ((b and 0xC0) == 0xC0) {
++                if (pos + 1 >= len) break
++                val ptr = ((b and 0x3F) shl 8) or (buf[pos + 1].toInt() and 0xFF)
++                if (endPos < 0) endPos = pos + 2
++                pos = ptr
++                jumps++
++                continue
++            }
++            pos++
++            if (pos + b > len) break
++            parts.add(String(buf, pos, b, StandardCharsets.UTF_8))
++            pos += b
++        }
++        return Pair(parts.joinToString("."), if (endPos >= 0) endPos else pos)
++    }
++
++    private fun parseSrvResponse(buf: ByteArray, len: Int): List<SrvTarget> {
++        if (len < 12) return emptyList()
++        val qdCount = ((buf[4].toInt() and 0xFF) shl 8) or (buf[5].toInt() and 0xFF)
++        val anCount = ((buf[6].toInt() and 0xFF) shl 8) or (buf[7].toInt() and 0xFF)
++        var off = 12
++        repeat(qdCount) {
++            val (_, nextOff) = readDnsName(buf, len, off)
++            off = nextOff + 4
++        }
++        val results = mutableListOf<SrvTarget>()
++        repeat(anCount) {
++            if (off + 12 > len) return results
++            val (_, afterName) = readDnsName(buf, len, off)
++            if (afterName + 10 > len) return results
++            val rtype = ((buf[afterName].toInt() and 0xFF) shl 8) or (buf[afterName + 1].toInt() and 0xFF)
++            val rdLen = ((buf[afterName + 8].toInt() and 0xFF) shl 8) or (buf[afterName + 9].toInt() and 0xFF)
++            val rdataStart = afterName + 10
++            if (rdataStart + rdLen > len) return results
++            if (rtype == TYPE_SRV && rdLen > 6) {
++                val prio = ((buf[rdataStart].toInt() and 0xFF) shl 8) or (buf[rdataStart + 1].toInt() and 0xFF)
++                val weight = ((buf[rdataStart + 2].toInt() and 0xFF) shl 8) or (buf[rdataStart + 3].toInt() and 0xFF)
++                val port = ((buf[rdataStart + 4].toInt() and 0xFF) shl 8) or (buf[rdataStart + 5].toInt() and 0xFF)
++                val (target, _) = readDnsName(buf, len, rdataStart + 6)
++                if (target.isNotBlank() && port > 0) {
++                    results.add(SrvTarget(prio, weight, port, target))
++                }
++            }
++            off = rdataStart + rdLen
++        }
++        return results
++    }
++}
+diff --git a/app/src/main/java/org/linphone/ui/assistant/viewmodel/ThirdPartySipAccountLoginViewModel.kt b/app/src/main/java/org/linphone/ui/assistant/viewmodel/ThirdPartySipAccountLoginViewModel.kt
+index af8ad63..2b27e24 100644
+--- a/app/src/main/java/org/linphone/ui/assistant/viewmodel/ThirdPartySipAccountLoginViewModel.kt
++++ b/app/src/main/java/org/linphone/ui/assistant/viewmodel/ThirdPartySipAccountLoginViewModel.kt
+@@ -32,9 +32,11 @@ import org.linphone.core.AuthInfo
+ import org.linphone.core.Core
+ import org.linphone.core.CoreListenerStub
+ import org.linphone.core.Factory
++import org.linphone.core.MediaEncryption
+ import org.linphone.core.Reason
+ import org.linphone.core.RegistrationState
+ import org.linphone.core.TransportType
++import org.linphone.core.sipauth.SipTlsAuthClient
+ import org.linphone.core.tools.Log
+ import org.linphone.ui.GenericViewModel
+ import org.linphone.utils.AppUtils
+@@ -71,6 +73,10 @@ class ThirdPartySipAccountLoginViewModel
+ 
+     val outboundProxy = MutableLiveData<String>()
+ 
++    val modernAuthEnabled = MutableLiveData<Boolean>(true)
++
++    val totpCode = MutableLiveData<String>()
++
+     val loginEnabled = MediatorLiveData<Boolean>()
+ 
+     val registrationInProgress = MutableLiveData<Boolean>()
+@@ -223,16 +229,44 @@ class ThirdPartySipAccountLoginViewModel
+                 return@postOnCoreThread
+             }
+ 
++            val selectedTransport = transport.value.orEmpty().trim()
++            val useModernAuth = modernAuthEnabled.value == true &&
++                (selectedTransport.isEmpty() || selectedTransport.equals(TransportType.Tls.name, ignoreCase = true))
++            val effectivePassword = if (useModernAuth) {
++                registrationInProgress.postValue(true)
++                val authRes = SipTlsAuthClient.login(
++                    domain = domainAddress?.domain ?: domainValue,
++                    user = user,
++                    password = password.value.orEmpty(),
++                    totp = totpCode.value.orEmpty().trim()
++                )
++                if (!authRes.ok || authRes.sipSecret.isEmpty()) {
++                    registrationInProgress.postValue(false)
++                    val errMsg = authRes.error.ifBlank { "现代认证失败 (${authRes.sipStatus})" }
++                    Log.e("$TAG SIP-TLS modern auth failed: $errMsg (status=${authRes.sipStatus}, totpReq=${authRes.totpRequired})")
++                    accountLoginErrorEvent.postValue(Event(errMsg))
++                    return@postOnCoreThread
++                }
++                Log.i("$TAG SIP-TLS modern auth succeeded, issued 256-bit SIP key for [$user@$domain]")
++                authRes.sipSecret
++            } else {
++                password.value.orEmpty().trim()
++            }
++
+             newlyCreatedAuthInfo = Factory.instance().createAuthInfo(
+                 user,
+                 userId,
+-                password.value.orEmpty().trim(),
++                effectivePassword,
+                 null,
+                 null,
+                 domainAddress?.domain ?: domainValue
+             )
+             core.addAuthInfo(newlyCreatedAuthInfo)
+ 
++            if (useModernAuth) {
++                core.mediaEncryption = MediaEncryption.ZRTP
++            }
++
+             val accountParams = core.createAccountParams()
+ 
+             if (displayName.value.orEmpty().isNotEmpty()) {
+diff --git a/app/src/main/java/org/linphone/ui/main/settings/SipAccountSecurityDialog.kt b/app/src/main/java/org/linphone/ui/main/settings/SipAccountSecurityDialog.kt
+new file mode 100644
+index 0000000..048e874
+--- /dev/null
++++ b/app/src/main/java/org/linphone/ui/main/settings/SipAccountSecurityDialog.kt
+@@ -0,0 +1,221 @@
++/*
++ * Native SIP Account Security Dialog (Argon2id login password, SIP key rotation, TOTP 2FA)
++ */
++package org.linphone.ui.main.settings
++
++import android.content.ClipData
++import android.content.ClipboardManager
++import android.content.Context
++import android.content.Intent
++import android.net.Uri
++import android.text.InputType
++import android.widget.EditText
++import android.widget.LinearLayout
++import android.widget.Toast
++import androidx.appcompat.app.AlertDialog
++import org.linphone.R
++import org.linphone.core.sipauth.SipTlsAuthClient
++import org.linphone.ui.main.settings.viewmodel.AccountSettingsViewModel
++
++object SipAccountSecurityDialog {
++
++    fun showMenu(
++        context: Context,
++        domain: String,
++        username: String,
++        viewModel: AccountSettingsViewModel,
++        onLocalPasswordFallback: () -> Unit
++    ) {
++        val items = arrayOf(
++            context.getString(R.string.sip_auth_action_change_login_password),
++            context.getString(R.string.sip_auth_action_rotate_sip_key),
++            context.getString(R.string.sip_auth_action_manage_totp),
++            context.getString(R.string.sip_auth_action_local_password_only)
++        )
++        AlertDialog.Builder(context)
++            .setTitle(R.string.sip_auth_security_title)
++            .setItems(items) { _, which ->
++                when (which) {
++                    0 -> showChangePasswordDialog(context, domain, username)
++                    1 -> showRotateSipKeyDialog(context, domain, username, viewModel)
++                    2 -> showTotpMenuDialog(context, domain, username)
++                    3 -> onLocalPasswordFallback()
++                }
++            }
++            .setNegativeButton(android.R.string.cancel, null)
++            .show()
++    }
++
++    private fun makeContainer(context: Context, vararg views: EditText): LinearLayout {
++        val pad = (16 * context.resources.displayMetrics.density).toInt()
++        return LinearLayout(context).apply {
++            orientation = LinearLayout.VERTICAL
++            setPadding(pad, pad / 2, pad, 0)
++            views.forEach { addView(it) }
++        }
++    }
++
++    private fun makeInput(context: Context, hint: String, inputType: Int): EditText {
++        return EditText(context).apply {
++            this.hint = hint
++            this.inputType = inputType
++        }
++    }
++
++    private fun showChangePasswordDialog(context: Context, domain: String, username: String) {
++        val oldPw = makeInput(context, context.getString(R.string.sip_auth_hint_old_password), InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD)
++        val newPw = makeInput(context, context.getString(R.string.sip_auth_hint_new_password), InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD)
++        val totp = makeInput(context, context.getString(R.string.sip_auth_hint_totp_optional), InputType.TYPE_CLASS_NUMBER)
++
++        AlertDialog.Builder(context)
++            .setTitle(R.string.sip_auth_action_change_login_password)
++            .setView(makeContainer(context, oldPw, newPw, totp))
++            .setPositiveButton(android.R.string.ok) { _, _ ->
++                val o = oldPw.text.toString()
++                val n = newPw.text.toString()
++                val t = totp.text.toString().trim()
++                if (n.length < 8) {
++                    Toast.makeText(context, R.string.sip_auth_password_too_short, Toast.LENGTH_SHORT).show()
++                    return@setPositiveButton
++                }
++                Thread {
++                    val res = SipTlsAuthClient.changePassword(domain, username, o, n, t)
++                    (context as? android.app.Activity)?.runOnUiThread {
++                        val msg = if (res.ok) context.getString(R.string.sip_auth_change_password_ok) else res.error.ifBlank { "修改失败" }
++                        Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
++                    }
++                }.start()
++            }
++            .setNegativeButton(android.R.string.cancel, null)
++            .show()
++    }
++
++    private fun showRotateSipKeyDialog(
++        context: Context,
++        domain: String,
++        username: String,
++        viewModel: AccountSettingsViewModel
++    ) {
++        val pw = makeInput(context, context.getString(R.string.sip_auth_hint_login_password), InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD)
++        val totp = makeInput(context, context.getString(R.string.sip_auth_hint_totp_optional), InputType.TYPE_CLASS_NUMBER)
++
++        AlertDialog.Builder(context)
++            .setTitle(R.string.sip_auth_action_rotate_sip_key)
++            .setMessage(R.string.sip_auth_rotate_desc)
++            .setView(makeContainer(context, pw, totp))
++            .setPositiveButton(android.R.string.ok) { _, _ ->
++                val p = pw.text.toString()
++                val t = totp.text.toString().trim()
++                Thread {
++                    val res = SipTlsAuthClient.rotateSipKey(domain, username, p, t)
++                    (context as? android.app.Activity)?.runOnUiThread {
++                        if (res.ok && res.sipSecret.isNotEmpty()) {
++                            viewModel.updateAccountPassword(res.sipSecret)
++                            Toast.makeText(context, R.string.sip_auth_rotate_ok, Toast.LENGTH_LONG).show()
++                        } else {
++                            Toast.makeText(context, res.error.ifBlank { "轮换失败" }, Toast.LENGTH_LONG).show()
++                        }
++                    }
++                }.start()
++            }
++            .setNegativeButton(android.R.string.cancel, null)
++            .show()
++    }
++
++    private fun showTotpMenuDialog(context: Context, domain: String, username: String) {
++        val options = arrayOf(
++            context.getString(R.string.sip_auth_totp_enable),
++            context.getString(R.string.sip_auth_totp_disable)
++        )
++        AlertDialog.Builder(context)
++            .setTitle(R.string.sip_auth_action_manage_totp)
++            .setItems(options) { _, which ->
++                if (which == 0) showTotpEnableDialog(context, domain, username)
++                else showTotpDisableDialog(context, domain, username)
++            }
++            .setNegativeButton(android.R.string.cancel, null)
++            .show()
++    }
++
++    private fun showTotpEnableDialog(context: Context, domain: String, username: String) {
++        val pw = makeInput(context, context.getString(R.string.sip_auth_hint_login_password), InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD)
++        AlertDialog.Builder(context)
++            .setTitle(R.string.sip_auth_totp_enable)
++            .setView(makeContainer(context, pw))
++            .setPositiveButton(android.R.string.ok) { _, _ ->
++                val p = pw.text.toString()
++                Thread {
++                    val res = SipTlsAuthClient.setupTotp(domain, username, p)
++                    (context as? android.app.Activity)?.runOnUiThread {
++                        if (res.ok && res.totpSecret.isNotEmpty()) {
++                            showTotpConfirmDialog(context, domain, username, p, res.totpSecret, res.otpauthUri)
++                        } else {
++                            Toast.makeText(context, res.error.ifBlank { "获取 2FA 密钥失败" }, Toast.LENGTH_LONG).show()
++                        }
++                    }
++                }.start()
++            }
++            .setNegativeButton(android.R.string.cancel, null)
++            .show()
++    }
++
++    private fun showTotpConfirmDialog(
++        context: Context,
++        domain: String,
++        username: String,
++        loginPassword: String,
++        secret: String,
++        otpauthUri: String
++    ) {
++        val codeInput = makeInput(context, context.getString(R.string.sip_auth_hint_totp_6digits), InputType.TYPE_CLASS_NUMBER)
++        val msg = context.getString(R.string.sip_auth_totp_secret_msg, secret)
++        AlertDialog.Builder(context)
++            .setTitle(R.string.sip_auth_totp_confirm_title)
++            .setMessage(msg)
++            .setView(makeContainer(context, codeInput))
++            .setNeutralButton(R.string.sip_auth_totp_copy_key) { _, _ ->
++                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
++                cm.setPrimaryClip(ClipData.newPlainText("TOTP", secret))
++                if (otpauthUri.isNotEmpty()) {
++                    try {
++                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(otpauthUri)))
++                    } catch (_: Exception) {
++                    }
++                }
++                Toast.makeText(context, R.string.sip_auth_totp_copied, Toast.LENGTH_SHORT).show()
++            }
++            .setPositiveButton(android.R.string.ok) { _, _ ->
++                val code = codeInput.text.toString().trim()
++                Thread {
++                    val res = SipTlsAuthClient.confirmTotp(domain, username, loginPassword, code)
++                    (context as? android.app.Activity)?.runOnUiThread {
++                        val txt = if (res.ok) context.getString(R.string.sip_auth_totp_enabled_ok) else res.error.ifBlank { "验证码错误" }
++                        Toast.makeText(context, txt, Toast.LENGTH_LONG).show()
++                    }
++                }.start()
++            }
++            .setNegativeButton(android.R.string.cancel, null)
++            .show()
++    }
++
++    private fun showTotpDisableDialog(context: Context, domain: String, username: String) {
++        val pw = makeInput(context, context.getString(R.string.sip_auth_hint_login_password), InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD)
++        val totp = makeInput(context, context.getString(R.string.sip_auth_hint_totp_6digits), InputType.TYPE_CLASS_NUMBER)
++        AlertDialog.Builder(context)
++            .setTitle(R.string.sip_auth_totp_disable)
++            .setView(makeContainer(context, pw, totp))
++            .setPositiveButton(android.R.string.ok) { _, _ ->
++                val p = pw.text.toString()
++                val t = totp.text.toString().trim()
++                Thread {
++                    val res = SipTlsAuthClient.disableTotp(domain, username, p, t)
++                    (context as? android.app.Activity)?.runOnUiThread {
++                        val txt = if (res.ok) context.getString(R.string.sip_auth_totp_disabled_ok) else res.error.ifBlank { "关闭失败" }
++                        Toast.makeText(context, txt, Toast.LENGTH_LONG).show()
++                    }
++                }.start()
++            }
++            .setNegativeButton(android.R.string.cancel, null)
++            .show()
++    }
++}
+diff --git a/app/src/main/java/org/linphone/ui/main/settings/fragment/AccountSettingsFragment.kt b/app/src/main/java/org/linphone/ui/main/settings/fragment/AccountSettingsFragment.kt
+index ceec8bb..e2690a1 100644
+--- a/app/src/main/java/org/linphone/ui/main/settings/fragment/AccountSettingsFragment.kt
++++ b/app/src/main/java/org/linphone/ui/main/settings/fragment/AccountSettingsFragment.kt
+@@ -33,6 +33,7 @@ import org.linphone.core.tools.Log
+ import org.linphone.databinding.AccountSettingsFragmentBinding
+ import org.linphone.ui.GenericActivity
+ import org.linphone.ui.main.fragment.GenericMainFragment
++import org.linphone.ui.main.settings.SipAccountSecurityDialog
+ import org.linphone.utils.PasswordDialogModel
+ import org.linphone.ui.main.settings.viewmodel.AccountSettingsViewModel
+ import org.linphone.utils.DialogUtils
+@@ -87,7 +88,19 @@ class AccountSettingsFragment : GenericMainFragment() {
+         }
+ 
+         binding.setUpdatePasswordClickListener {
+-            showUpdatePasswordDialog()
++            val identityParts = args.accountIdentity.removePrefix("sip:").removePrefix("sips:").split("@")
++            val user = identityParts.getOrNull(0).orEmpty()
++            val domain = identityParts.getOrNull(1)?.substringBefore(";").orEmpty()
++            if (user.isNotEmpty() && domain.isNotEmpty()) {
++                SipAccountSecurityDialog.showMenu(
++                    requireContext(),
++                    domain,
++                    user,
++                    viewModel
++                ) { showUpdatePasswordDialog() }
++            } else {
++                showUpdatePasswordDialog()
++            }
+         }
+ 
+         binding.setOutboundProxyTooltipClickListener {
+diff --git a/app/src/main/res/layout/assistant_third_party_sip_account_login_fragment.xml b/app/src/main/res/layout/assistant_third_party_sip_account_login_fragment.xml
+index 53a1858..3ae427d 100644
+--- a/app/src/main/res/layout/assistant_third_party_sip_account_login_fragment.xml
++++ b/app/src/main/res/layout/assistant_third_party_sip_account_login_fragment.xml
+@@ -380,6 +380,59 @@
+                     app:layout_constraintStart_toStartOf="parent"
+                     app:layout_constraintEnd_toEndOf="parent"/>
+ 
++                <androidx.appcompat.widget.AppCompatCheckBox
++                    style="@style/default_text_style"
++                    android:id="@+id/modern_auth_toggle"
++                    android:layout_width="0dp"
++                    android:layout_height="wrap_content"
++                    android:layout_marginTop="14dp"
++                    android:layout_marginStart="16dp"
++                    android:layout_marginEnd="16dp"
++                    android:checked="@={viewModel.modernAuthEnabled}"
++                    android:text="@string/sip_auth_modern_toggle"
++                    android:textSize="13sp"
++                    android:textColor="?attr/color_main2_600"
++                    app:layout_constraintWidth_max="@dimen/text_input_max_width"
++                    app:layout_constraintTop_toBottomOf="@id/outbound_proxy"
++                    app:layout_constraintStart_toStartOf="parent"
++                    app:layout_constraintEnd_toEndOf="parent" />
++
++                <androidx.appcompat.widget.AppCompatTextView
++                    style="@style/header_style"
++                    android:id="@+id/totp_label"
++                    android:layout_width="wrap_content"
++                    android:layout_height="wrap_content"
++                    android:layout_marginTop="10dp"
++                    android:layout_marginStart="16dp"
++                    android:layout_marginEnd="16dp"
++                    android:labelFor="@id/totp_code"
++                    android:text="@string/sip_auth_totp_label"
++                    android:visibility="@{viewModel.modernAuthEnabled ? View.VISIBLE : View.GONE, default=visible}"
++                    app:layout_constraintTop_toBottomOf="@id/modern_auth_toggle"
++                    app:layout_constraintStart_toStartOf="@id/totp_code"/>
++
++                <androidx.appcompat.widget.AppCompatEditText
++                    style="@style/default_text_style"
++                    android:id="@+id/totp_code"
++                    android:layout_width="0dp"
++                    android:layout_height="50dp"
++                    android:layout_marginStart="16dp"
++                    android:layout_marginEnd="16dp"
++                    android:paddingStart="20dp"
++                    android:paddingEnd="20dp"
++                    android:text="@={viewModel.totpCode}"
++                    android:textSize="14sp"
++                    android:textColor="?attr/color_main2_600"
++                    android:background="@drawable/edit_text_background"
++                    android:inputType="number"
++                    android:maxLength="6"
++                    android:hint="@string/sip_auth_totp_hint"
++                    android:visibility="@{viewModel.modernAuthEnabled ? View.VISIBLE : View.GONE, default=visible}"
++                    app:layout_constraintWidth_max="@dimen/text_input_max_width"
++                    app:layout_constraintTop_toBottomOf="@id/totp_label"
++                    app:layout_constraintStart_toStartOf="parent"
++                    app:layout_constraintEnd_toEndOf="parent"/>
++
+                 <androidx.appcompat.widget.AppCompatTextView
+                     style="@style/primary_button_label_style"
+                     android:onClick="@{() -> viewModel.login()}"
+@@ -387,14 +440,14 @@
+                     android:id="@+id/login"
+                     android:layout_width="0dp"
+                     android:layout_height="wrap_content"
+-                    android:layout_marginTop="32dp"
++                    android:layout_marginTop="24dp"
+                     android:layout_marginStart="16dp"
+                     android:layout_marginEnd="16dp"
+                     android:layout_marginBottom="@dimen/screen_bottom_margin"
+                     android:text="@string/assistant_account_login"
+                     app:layout_constraintWidth_max="@dimen/button_max_width"
+                     app:layout_constraintVertical_bias="1"
+-                    app:layout_constraintTop_toBottomOf="@id/outbound_proxy"
++                    app:layout_constraintTop_toBottomOf="@id/totp_code"
+                     app:layout_constraintBottom_toTopOf="@id/mountains"
+                     app:layout_constraintStart_toStartOf="parent"
+                     app:layout_constraintEnd_toEndOf="parent" />
+diff --git a/app/src/main/res/values-zh-rCN/strings_sip_auth.xml b/app/src/main/res/values-zh-rCN/strings_sip_auth.xml
+new file mode 100644
+index 0000000..c2feedb
+--- /dev/null
++++ b/app/src/main/res/values-zh-rCN/strings_sip_auth.xml
+@@ -0,0 +1,28 @@
++<?xml version="1.0" encoding="utf-8"?>
++<resources>
++    <string name="sip_auth_modern_toggle">使用 SIP-TLS 现代认证（自动换发高熵密钥）</string>
++    <string name="sip_auth_totp_label">两步验证码（2FA，未开启可留空）</string>
++    <string name="sip_auth_totp_hint">6 位动态验证码</string>
++    <string name="sip_auth_security_title">账号安全与密码管理</string>
++    <string name="sip_auth_action_change_login_password">修改登录密码（不断通话）</string>
++    <string name="sip_auth_action_rotate_sip_key">轮换 SIP 密钥并踢掉旧设备</string>
++    <string name="sip_auth_action_manage_totp">管理两步验证（TOTP 2FA）</string>
++    <string name="sip_auth_action_local_password_only">仅更新本地缓存 SIP 密码</string>
++    <string name="sip_auth_hint_old_password">当前登录密码</string>
++    <string name="sip_auth_hint_new_password">新登录密码（至少 8 位）</string>
++    <string name="sip_auth_hint_login_password">当前登录密码</string>
++    <string name="sip_auth_hint_totp_optional">6 位 2FA 验证码（未开启留空）</string>
++    <string name="sip_auth_hint_totp_6digits">6 位动态验证码</string>
++    <string name="sip_auth_password_too_short">新密码至少需要 8 位</string>
++    <string name="sip_auth_change_password_ok">登录密码已更新（当前通话与注册不受影响）</string>
++    <string name="sip_auth_rotate_desc">将向服务器申请新的 256-bit 随机 SIP 密钥并踢掉其他旧设备，本机自动更新并重新注册。</string>
++    <string name="sip_auth_rotate_ok">SIP 密钥已轮换并自动重新注册</string>
++    <string name="sip_auth_totp_enable">开启两步验证（2FA）</string>
++    <string name="sip_auth_totp_disable">关闭两步验证（2FA）</string>
++    <string name="sip_auth_totp_confirm_title">绑定验证器并确认</string>
++    <string name="sip_auth_totp_secret_msg">请在 Bitwarden / Google Authenticator 中手动添加以下密钥，再输入 6 位动态码确认：\n\n%1$s</string>
++    <string name="sip_auth_totp_copy_key">复制并打开验证器</string>
++    <string name="sip_auth_totp_copied">密钥已复制</string>
++    <string name="sip_auth_totp_enabled_ok">两步验证（2FA）已开启</string>
++    <string name="sip_auth_totp_disabled_ok">两步验证（2FA）已关闭</string>
++</resources>
+diff --git a/app/src/main/res/values/strings_sip_auth.xml b/app/src/main/res/values/strings_sip_auth.xml
+new file mode 100644
+index 0000000..a563169
+--- /dev/null
++++ b/app/src/main/res/values/strings_sip_auth.xml
+@@ -0,0 +1,28 @@
++<?xml version="1.0" encoding="utf-8"?>
++<resources>
++    <string name="sip_auth_modern_toggle">Use SIP-TLS modern auth (auto-issue high-entropy key)</string>
++    <string name="sip_auth_totp_label">2FA Code (optional if not enabled)</string>
++    <string name="sip_auth_totp_hint">6-digit TOTP code</string>
++    <string name="sip_auth_security_title">Account Security &amp; Password</string>
++    <string name="sip_auth_action_change_login_password">Change login password (no call drop)</string>
++    <string name="sip_auth_action_rotate_sip_key">Rotate SIP key &amp; kick old devices</string>
++    <string name="sip_auth_action_manage_totp">Manage two-factor auth (TOTP 2FA)</string>
++    <string name="sip_auth_action_local_password_only">Update local cached SIP password only</string>
++    <string name="sip_auth_hint_old_password">Current login password</string>
++    <string name="sip_auth_hint_new_password">New login password (min 8 chars)</string>
++    <string name="sip_auth_hint_login_password">Current login password</string>
++    <string name="sip_auth_hint_totp_optional">6-digit 2FA code (if enabled)</string>
++    <string name="sip_auth_hint_totp_6digits">6-digit TOTP code</string>
++    <string name="sip_auth_password_too_short">New password must be at least 8 characters</string>
++    <string name="sip_auth_change_password_ok">Login password updated (active calls unaffected)</string>
++    <string name="sip_auth_rotate_desc">Requests a new 256-bit random SIP key from the server, kicks other old devices, and re-registers this device.</string>
++    <string name="sip_auth_rotate_ok">SIP key rotated and re-registered</string>
++    <string name="sip_auth_totp_enable">Enable 2FA (TOTP)</string>
++    <string name="sip_auth_totp_disable">Disable 2FA (TOTP)</string>
++    <string name="sip_auth_totp_confirm_title">Add to Authenticator &amp; Confirm</string>
++    <string name="sip_auth_totp_secret_msg">Add this secret in Bitwarden / Google Authenticator, then enter the 6-digit code:\n\n%1$s</string>
++    <string name="sip_auth_totp_copy_key">Copy &amp; Open Authenticator</string>
++    <string name="sip_auth_totp_copied">Secret copied</string>
++    <string name="sip_auth_totp_enabled_ok">2FA (TOTP) enabled</string>
++    <string name="sip_auth_totp_disabled_ok">2FA (TOTP) disabled</string>
++</resources>
