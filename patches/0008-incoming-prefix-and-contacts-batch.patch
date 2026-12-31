@@ -1,0 +1,699 @@
+diff --git a/app/src/main/java/org/linphone/telecom/nativecall/NativeDialerTelecomManager.kt b/app/src/main/java/org/linphone/telecom/nativecall/NativeDialerTelecomManager.kt
+index a1761e6..8cdc790 100644
+--- a/app/src/main/java/org/linphone/telecom/nativecall/NativeDialerTelecomManager.kt
++++ b/app/src/main/java/org/linphone/telecom/nativecall/NativeDialerTelecomManager.kt
+@@ -54,6 +54,7 @@ class NativeDialerTelecomManager(private val context: Context) {
+ 
+         private const val PREFS_NAME = "linphone_native_dialer_prefs"
+         private const val PREF_OUTGOING_REDIRECT_PREFIX = "outgoing_redirect_prefix"
++        private const val PREF_INCOMING_ADD_PREFIX = "incoming_add_prefix"
+     }
+ 
+     private val prefs by lazy {
+@@ -97,6 +98,17 @@ class NativeDialerTelecomManager(private val context: Context) {
+         Log.i("$TAG Updated outgoing redirect prefix to [$cleaned]")
+     }
+ 
++    @AnyThread
++    fun isIncomingAddPrefixEnabled(): Boolean {
++        return prefs.getBoolean(PREF_INCOMING_ADD_PREFIX, true)
++    }
++
++    @AnyThread
++    fun setIncomingAddPrefixEnabled(enabled: Boolean) {
++        prefs.edit().putBoolean(PREF_INCOMING_ADD_PREFIX, enabled).apply()
++        Log.i("$TAG Updated incoming add prefix enabled to [$enabled]")
++    }
++
+     @AnyThread
+     fun resolveRedirectTargetUri(handle: Uri): Uri? {
+         if (consumeArmedOutgoingRedirect()) {
+@@ -432,10 +444,11 @@ class NativeDialerTelecomManager(private val context: Context) {
+         val originDomain = call.remoteParams?.getCustomHeader("X-Origin-Domain")
+             ?.takeIf { it.isNotBlank() }
+             ?: remote.domain
++        val effectivePrefix = if (isIncomingAddPrefixEnabled()) getOutgoingRedirectPrefix() else ""
+         val mappedIncoming = multiServerDialingManager.formatIncomingTelecomNumber(
+             remoteUser = username,
+             originDomain = originDomain,
+-            redirectPrefix = getOutgoingRedirectPrefix()
++            redirectPrefix = effectivePrefix
+         )
+         val incomingUri: Uri = when {
+             mappedIncoming != null -> {
+@@ -443,7 +456,13 @@ class NativeDialerTelecomManager(private val context: Context) {
+                 "tel:$mappedIncoming".toUri()
+             }
+             username.isNotEmpty() && (username.startsWith("+") || username.isDigitsOnly()) -> {
+-                "tel:$username".toUri()
++                val displayNum = if (effectivePrefix.isNotEmpty() && !username.startsWith(effectivePrefix)) {
++                    "$effectivePrefix$username"
++                } else {
++                    username
++                }
++                Log.i("$TAG Incoming single-server [$username] -> tel:$displayNum (addPrefix=${isIncomingAddPrefixEnabled()})")
++                "tel:$displayNum".toUri()
+             }
+             else -> {
+                 remote.asStringUriOnly().toUri()
+diff --git a/app/src/main/java/org/linphone/ui/main/settings/ContactsPrefixBatchDialog.kt b/app/src/main/java/org/linphone/ui/main/settings/ContactsPrefixBatchDialog.kt
+new file mode 100644
+index 0000000..b3bd9d9
+--- /dev/null
++++ b/app/src/main/java/org/linphone/ui/main/settings/ContactsPrefixBatchDialog.kt
+@@ -0,0 +1,445 @@
++/*
++ * Batch Contacts Prefix / Sed Regex Updater Dialog
++ * Filters contacts by display name (starts with / ends with / contains / regex; default keyword "sip")
++ * and rewrites phone numbers either by prefix replacement or sed-style regex replacement with preview.
++ */
++package org.linphone.ui.main.settings
++
++import android.Manifest
++import android.app.Activity
++import android.content.ContentProviderOperation
++import android.content.Context
++import android.content.pm.PackageManager
++import android.provider.ContactsContract
++import android.view.View
++import android.widget.AdapterView
++import android.widget.ArrayAdapter
++import android.widget.EditText
++import android.widget.LinearLayout
++import android.widget.ScrollView
++import android.widget.Spinner
++import android.widget.TextView
++import android.widget.Toast
++import androidx.appcompat.app.AlertDialog
++import androidx.core.content.ContextCompat
++import org.linphone.R
++import org.linphone.core.tools.Log
++
++object ContactsPrefixBatchDialog {
++    private const val TAG = "[Contacts Prefix Batch]"
++    private const val DEFAULT_NAME_KEYWORD = "sip"
++
++    enum class NameMatchMode {
++        STARTS_WITH,
++        ENDS_WITH,
++        CONTAINS,
++        REGEX
++    }
++
++    enum class NumberRewriteMode {
++        PREFIX,
++        SED_REGEX
++    }
++
++    private data class ParsedSedRule(
++        val regex: Regex,
++        val replacement: String,
++        val global: Boolean
++    )
++
++    private data class ContactChange(
++        val dataId: Long,
++        val displayName: String,
++        val oldNumber: String,
++        val newNumber: String
++    )
++
++    fun show(context: Context, currentPrefix: String) {
++        val hasRead = ContextCompat.checkSelfPermission(context, Manifest.permission.READ_CONTACTS) == PackageManager.PERMISSION_GRANTED
++        val hasWrite = ContextCompat.checkSelfPermission(context, Manifest.permission.WRITE_CONTACTS) == PackageManager.PERMISSION_GRANTED
++        if (!hasRead || !hasWrite) {
++            Toast.makeText(context, R.string.contacts_batch_permission_required, Toast.LENGTH_LONG).show()
++            return
++        }
++
++        val pad = (16 * context.resources.displayMetrics.density).toInt()
++        val smallPad = (8 * context.resources.displayMetrics.density).toInt()
++
++        val nameModeLabels = arrayOf(
++            context.getString(R.string.contacts_batch_name_mode_starts),
++            context.getString(R.string.contacts_batch_name_mode_ends),
++            context.getString(R.string.contacts_batch_name_mode_contains),
++            context.getString(R.string.contacts_batch_name_mode_regex)
++        )
++        val nameModeSpinner = Spinner(context).apply {
++            adapter = ArrayAdapter(context, android.R.layout.simple_spinner_dropdown_item, nameModeLabels)
++            setSelection(2) // Default: contains
++        }
++
++        val nameKeywordInput = EditText(context).apply {
++            hint = context.getString(R.string.contacts_batch_name_keyword_hint)
++            setText(DEFAULT_NAME_KEYWORD)
++            setSingleLine(true)
++        }
++
++        val rewriteModeLabels = arrayOf(
++            context.getString(R.string.contacts_batch_rewrite_mode_prefix),
++            context.getString(R.string.contacts_batch_rewrite_mode_sed)
++        )
++        val rewriteModeSpinner = Spinner(context).apply {
++            adapter = ArrayAdapter(context, android.R.layout.simple_spinner_dropdown_item, rewriteModeLabels)
++            setSelection(0)
++        }
++
++        val oldPrefixInput = EditText(context).apply {
++            hint = context.getString(R.string.contacts_batch_old_prefix_hint)
++            setSingleLine(true)
++        }
++        val newPrefixInput = EditText(context).apply {
++            hint = context.getString(R.string.contacts_batch_new_prefix_hint)
++            setText(currentPrefix)
++            setSingleLine(true)
++        }
++        val prefixContainer = LinearLayout(context).apply {
++            orientation = LinearLayout.VERTICAL
++            addView(labelView(context, R.string.contacts_batch_old_prefix_label, smallPad))
++            addView(oldPrefixInput)
++            addView(labelView(context, R.string.contacts_batch_new_prefix_label, smallPad))
++            addView(newPrefixInput)
++        }
++
++        val sedPatternInput = EditText(context).apply {
++            hint = context.getString(R.string.contacts_batch_sed_pattern_hint)
++            setSingleLine(true)
++        }
++        val sedReplacementInput = EditText(context).apply {
++            hint = context.getString(R.string.contacts_batch_sed_replacement_hint)
++            setSingleLine(true)
++        }
++        val sedContainer = LinearLayout(context).apply {
++            orientation = LinearLayout.VERTICAL
++            visibility = View.GONE
++            addView(labelView(context, R.string.contacts_batch_sed_pattern_label, smallPad))
++            addView(sedPatternInput)
++            addView(labelView(context, R.string.contacts_batch_sed_replacement_label, smallPad))
++            addView(sedReplacementInput)
++        }
++
++        var userTouchedRewriteMode = false
++        rewriteModeSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
++            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
++                val isSed = position == 1
++                prefixContainer.visibility = if (isSed) View.GONE else View.VISIBLE
++                sedContainer.visibility = if (isSed) View.VISIBLE else View.GONE
++            }
++
++            override fun onNothingSelected(parent: AdapterView<*>?) {}
++        }
++        rewriteModeSpinner.setOnTouchListener { _, _ ->
++            userTouchedRewriteMode = true
++            false
++        }
++        nameModeSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
++            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
++                if (position == 3 && !userTouchedRewriteMode) {
++                    rewriteModeSpinner.setSelection(1)
++                }
++            }
++
++            override fun onNothingSelected(parent: AdapterView<*>?) {}
++        }
++
++        val root = LinearLayout(context).apply {
++            orientation = LinearLayout.VERTICAL
++            setPadding(pad, smallPad, pad, smallPad)
++            addView(labelView(context, R.string.contacts_batch_name_mode_label, 0))
++            addView(nameModeSpinner)
++            addView(labelView(context, R.string.contacts_batch_name_keyword_label, smallPad))
++            addView(nameKeywordInput)
++            addView(labelView(context, R.string.contacts_batch_rewrite_mode_label, smallPad))
++            addView(rewriteModeSpinner)
++            addView(prefixContainer)
++            addView(sedContainer)
++        }
++        val scroll = ScrollView(context).apply { addView(root) }
++
++        AlertDialog.Builder(context)
++            .setTitle(R.string.contacts_batch_dialog_title)
++            .setView(scroll)
++            .setPositiveButton(R.string.contacts_batch_scan_preview) { _, _ ->
++                val nameMode = NameMatchMode.entries[nameModeSpinner.selectedItemPosition]
++                val nameQuery = nameKeywordInput.text.toString().trim()
++                val rewriteMode = if (rewriteModeSpinner.selectedItemPosition == 1) {
++                    NumberRewriteMode.SED_REGEX
++                } else {
++                    NumberRewriteMode.PREFIX
++                }
++                val oldPrefix = oldPrefixInput.text.toString().trim()
++                val newPrefix = newPrefixInput.text.toString().trim()
++                val sedPat = sedPatternInput.text.toString().trim()
++                val sedRep = sedReplacementInput.text.toString()
++
++                if (rewriteMode == NumberRewriteMode.PREFIX && nameQuery.isEmpty() && oldPrefix.isEmpty()) {
++                    Toast.makeText(context, R.string.contacts_batch_need_filter, Toast.LENGTH_LONG).show()
++                    return@setPositiveButton
++                }
++
++                val nameRegex = if (nameMode == NameMatchMode.REGEX && nameQuery.isNotEmpty()) {
++                    try {
++                        Regex(nameQuery)
++                    } catch (e: Exception) {
++                        Toast.makeText(context, "人名正则语法错误: ${e.message}", Toast.LENGTH_LONG).show()
++                        return@setPositiveButton
++                    }
++                } else {
++                    null
++                }
++
++                val sedRule = if (rewriteMode == NumberRewriteMode.SED_REGEX) {
++                    try {
++                        parseSedOrRegex(sedPat, sedRep)
++                    } catch (e: Exception) {
++                        Toast.makeText(context, "号码正则/sed 语法错误: ${e.message}", Toast.LENGTH_LONG).show()
++                        return@setPositiveButton
++                    }
++                } else {
++                    null
++                }
++
++                scanAndPreview(
++                    context = context,
++                    nameMode = nameMode,
++                    nameQuery = nameQuery,
++                    nameRegex = nameRegex,
++                    rewriteMode = rewriteMode,
++                    oldPrefix = oldPrefix,
++                    newPrefix = newPrefix,
++                    sedRule = sedRule
++                )
++            }
++            .setNegativeButton(android.R.string.cancel, null)
++            .show()
++    }
++
++    private fun labelView(context: Context, resId: Int, topMarginPx: Int): TextView {
++        return TextView(context).apply {
++            setText(resId)
++            textSize = 13f
++            setPadding(0, topMarginPx, 0, 2)
++        }
++    }
++
++    private fun parseSedOrRegex(patternInput: String, replacementInput: String): ParsedSedRule {
++        if (patternInput.isEmpty()) {
++            throw IllegalArgumentException("表达式不能为空")
++        }
++        // Support full sed syntax like s/^99(\d+)/88\1/gi (delimiters: / | # @)
++        if (patternInput.length >= 4 && patternInput[0] == 's' && patternInput[1] in listOf('/', '|', '#', '@')) {
++            val delim = patternInput[1]
++            val parts = splitUnescaped(patternInput.substring(2), delim)
++            if (parts.size >= 2) {
++                val pat = parts[0]
++                val rep = convertSedBackrefs(parts[1])
++                val flags = if (parts.size >= 3) parts[2] else ""
++                val opts = mutableSetOf<RegexOption>()
++                if (flags.contains('i', ignoreCase = true)) opts.add(RegexOption.IGNORE_CASE)
++                val global = flags.contains('g', ignoreCase = true)
++                return ParsedSedRule(Regex(pat, opts), rep, global)
++            }
++        }
++        return ParsedSedRule(
++            regex = Regex(patternInput),
++            replacement = convertSedBackrefs(replacementInput),
++            global = true
++        )
++    }
++
++    private fun splitUnescaped(input: String, delim: Char): List<String> {
++        val result = mutableListOf<String>()
++        val cur = StringBuilder()
++        var escaped = false
++        for (ch in input) {
++            if (escaped) {
++                cur.append('\\').append(ch)
++                escaped = false
++            } else if (ch == '\\') {
++                escaped = true
++            } else if (ch == delim) {
++                result.add(cur.toString())
++                cur.clear()
++            } else {
++                cur.append(ch)
++            }
++        }
++        if (escaped) cur.append('\\')
++        result.add(cur.toString())
++        return result
++    }
++
++    private fun convertSedBackrefs(rep: String): String {
++        val out = StringBuilder()
++        var i = 0
++        while (i < rep.length) {
++            val ch = rep[i]
++            if (ch == '\\' && i + 1 < rep.length) {
++                val next = rep[i + 1]
++                if (next in '1'..'9') {
++                    out.append('$').append(next)
++                    i += 2
++                    continue
++                } else if (next == '\\') {
++                    out.append("\\\\")
++                    i += 2
++                    continue
++                }
++            }
++            out.append(ch)
++            i++
++        }
++        return out.toString()
++    }
++
++    private fun matchesName(
++        displayName: String,
++        mode: NameMatchMode,
++        query: String,
++        regex: Regex?
++    ): Boolean {
++        if (query.isEmpty()) return true
++        return when (mode) {
++            NameMatchMode.STARTS_WITH -> displayName.startsWith(query, ignoreCase = true)
++            NameMatchMode.ENDS_WITH -> displayName.endsWith(query, ignoreCase = true)
++            NameMatchMode.CONTAINS -> displayName.contains(query, ignoreCase = true)
++            NameMatchMode.REGEX -> regex?.containsMatchIn(displayName) == true
++        }
++    }
++
++    private fun scanAndPreview(
++        context: Context,
++        nameMode: NameMatchMode,
++        nameQuery: String,
++        nameRegex: Regex?,
++        rewriteMode: NumberRewriteMode,
++        oldPrefix: String,
++        newPrefix: String,
++        sedRule: ParsedSedRule?
++    ) {
++        Thread {
++            val changes = mutableListOf<ContactChange>()
++            try {
++                val projection = arrayOf(
++                    ContactsContract.CommonDataKinds.Phone._ID,
++                    ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
++                    ContactsContract.CommonDataKinds.Phone.NUMBER
++                )
++                context.contentResolver.query(
++                    ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
++                    projection,
++                    null,
++                    null,
++                    ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME + " ASC"
++                )?.use { cursor ->
++                    val idIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone._ID)
++                    val nameIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME)
++                    val numIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.NUMBER)
++                    while (cursor.moveToNext()) {
++                        val id = cursor.getLong(idIdx)
++                        val name = cursor.getString(nameIdx).orEmpty().trim()
++                        val rawNum = cursor.getString(numIdx).orEmpty().trim()
++                        if (rawNum.isEmpty()) continue
++                        if (!matchesName(name, nameMode, nameQuery, nameRegex)) continue
++
++                        val updated = when (rewriteMode) {
++                            NumberRewriteMode.PREFIX -> {
++                                if (oldPrefix.isNotEmpty()) {
++                                    if (!rawNum.startsWith(oldPrefix)) continue
++                                    newPrefix + rawNum.substring(oldPrefix.length)
++                                } else {
++                                    if (newPrefix.isEmpty() || rawNum.startsWith(newPrefix)) continue
++                                    newPrefix + rawNum
++                                }
++                            }
++                            NumberRewriteMode.SED_REGEX -> {
++                                val rule = sedRule ?: continue
++                                if (!rule.regex.containsMatchIn(rawNum)) continue
++                                if (rule.global) {
++                                    rule.regex.replace(rawNum, rule.replacement)
++                                } else {
++                                    rule.regex.replaceFirst(rawNum, rule.replacement)
++                                }
++                            }
++                        }
++
++                        if (updated.isNotBlank() && updated != rawNum) {
++                            changes.add(ContactChange(id, name.ifEmpty { "(无名称)" }, rawNum, updated))
++                        }
++                    }
++                }
++            } catch (e: Exception) {
++                Log.e("$TAG Failed to scan contacts: $e")
++                (context as? Activity)?.runOnUiThread {
++                    Toast.makeText(context, "扫描通讯录失败: ${e.message}", Toast.LENGTH_LONG).show()
++                }
++                return@Thread
++            }
++
++            (context as? Activity)?.runOnUiThread {
++                if (changes.isEmpty()) {
++                    Toast.makeText(context, R.string.contacts_batch_no_matches, Toast.LENGTH_LONG).show()
++                    return@runOnUiThread
++                }
++                val labels = changes.map { "${it.displayName}: ${it.oldNumber} → ${it.newNumber}" }.toTypedArray()
++                val checked = BooleanArray(changes.size) { true }
++                AlertDialog.Builder(context)
++                    .setTitle(context.getString(R.string.contacts_batch_preview_title, changes.size))
++                    .setMultiChoiceItems(labels, checked) { _, which, isChecked ->
++                        checked[which] = isChecked
++                    }
++                    .setPositiveButton(R.string.contacts_batch_confirm_apply) { _, _ ->
++                        val selected = changes.filterIndexed { idx, _ -> checked[idx] }
++                        if (selected.isEmpty()) return@setPositiveButton
++                        applyChanges(context, selected)
++                    }
++                    .setNegativeButton(android.R.string.cancel, null)
++                    .show()
++            }
++        }.start()
++    }
++
++    private fun applyChanges(context: Context, selected: List<ContactChange>) {
++        Thread {
++            var updatedCount = 0
++            try {
++                for (chunk in selected.chunked(100)) {
++                    val ops = ArrayList<ContentProviderOperation>(chunk.size)
++                    for (item in chunk) {
++                        ops.add(
++                            ContentProviderOperation.newUpdate(ContactsContract.Data.CONTENT_URI)
++                                .withSelection(
++                                    "${ContactsContract.Data._ID} = ?",
++                                    arrayOf(item.dataId.toString())
++                                )
++                                .withValue(ContactsContract.CommonDataKinds.Phone.NUMBER, item.newNumber)
++                                .build()
++                        )
++                    }
++                    val results = context.contentResolver.applyBatch(ContactsContract.AUTHORITY, ops)
++                    updatedCount += results.sumOf { it.count ?: 0 }
++                }
++                Log.i("$TAG Batch updated $updatedCount contact phone numbers")
++                (context as? Activity)?.runOnUiThread {
++                    Toast.makeText(
++                        context,
++                        context.getString(R.string.contacts_batch_apply_done, updatedCount),
++                        Toast.LENGTH_LONG
++                    ).show()
++                }
++            } catch (e: Exception) {
++                Log.e("$TAG Failed to apply batch contact updates: $e")
++                (context as? Activity)?.runOnUiThread {
++                    Toast.makeText(context, "写入通讯录失败: ${e.message}", Toast.LENGTH_LONG).show()
++                }
++            }
++        }.start()
++    }
++}
+diff --git a/app/src/main/java/org/linphone/ui/main/settings/fragment/SettingsFragment.kt b/app/src/main/java/org/linphone/ui/main/settings/fragment/SettingsFragment.kt
+index f3f3ecf..e7bd7a8 100644
+--- a/app/src/main/java/org/linphone/ui/main/settings/fragment/SettingsFragment.kt
++++ b/app/src/main/java/org/linphone/ui/main/settings/fragment/SettingsFragment.kt
+@@ -50,6 +50,7 @@ import org.linphone.databinding.SettingsFragmentBinding
+ import org.linphone.ui.GenericActivity
+ import org.linphone.ui.main.fragment.GenericMainFragment
+ import org.linphone.utils.ConfirmationDialogModel
++import org.linphone.ui.main.settings.ContactsPrefixBatchDialog
+ import org.linphone.ui.main.settings.viewmodel.SettingsViewModel
+ import org.linphone.utils.AppUtils
+ import org.linphone.utils.DialogUtils
+@@ -243,6 +244,22 @@ class SettingsFragment : GenericMainFragment() {
+             coreContext.nativeDialerTelecomManager.setOutgoingRedirectPrefix(editable?.toString().orEmpty())
+         }
+ 
++        val incomingAddPrefixSwitch = binding.callsSettings.incomingAddPrefixSwitch
++        incomingAddPrefixSwitch.isChecked = coreContext.nativeDialerTelecomManager.isIncomingAddPrefixEnabled()
++        incomingAddPrefixSwitch.setOnCheckedChangeListener { _, isChecked ->
++            coreContext.nativeDialerTelecomManager.setIncomingAddPrefixEnabled(isChecked)
++        }
++        binding.callsSettings.incomingAddPrefixTitle.setOnClickListener {
++            incomingAddPrefixSwitch.isChecked = !incomingAddPrefixSwitch.isChecked
++        }
++
++        binding.callsSettings.batchUpdateContactsPrefixButton.setOnClickListener {
++            ContactsPrefixBatchDialog.show(
++                requireContext(),
++                coreContext.nativeDialerTelecomManager.getOutgoingRedirectPrefix()
++            )
++        }
++
+         binding.callsSettings.overlayRecordPermission.setOnClickListener {
+             coreContext.overlayRecordController.openOverlayPermissionSettings(requireContext())
+         }
+diff --git a/app/src/main/res/layout/settings_calls.xml b/app/src/main/res/layout/settings_calls.xml
+index 4ce47b7..ed26eb9 100644
+--- a/app/src/main/res/layout/settings_calls.xml
++++ b/app/src/main/res/layout/settings_calls.xml
+@@ -328,6 +328,65 @@
+             app:layout_constraintStart_toStartOf="@id/native_dialer_prefix_label"
+             app:layout_constraintTop_toBottomOf="@id/native_dialer_prefix_label" />
+ 
++        <androidx.appcompat.widget.AppCompatTextView
++            android:id="@+id/incoming_add_prefix_title"
++            style="@style/settings_title_style"
++            android:layout_width="0dp"
++            android:layout_height="wrap_content"
++            android:layout_marginStart="16dp"
++            android:layout_marginEnd="10dp"
++            android:ellipsize="end"
++            android:labelFor="@id/incoming_add_prefix_switch"
++            android:maxLines="2"
++            android:text="@string/settings_calls_incoming_add_prefix_title"
++            app:layout_constraintBottom_toBottomOf="@id/incoming_add_prefix_switch"
++            app:layout_constraintEnd_toStartOf="@id/incoming_add_prefix_switch"
++            app:layout_constraintStart_toStartOf="parent"
++            app:layout_constraintTop_toTopOf="@id/incoming_add_prefix_switch" />
++
++        <com.google.android.material.materialswitch.MaterialSwitch
++            android:id="@+id/incoming_add_prefix_switch"
++            style="@style/material_switch_style"
++            android:layout_width="wrap_content"
++            android:layout_height="wrap_content"
++            android:layout_marginTop="16dp"
++            android:layout_marginEnd="16dp"
++            app:layout_constraintEnd_toEndOf="parent"
++            app:layout_constraintTop_toBottomOf="@id/native_dialer_prefix_input" />
++
++        <androidx.appcompat.widget.AppCompatTextView
++            android:id="@+id/incoming_add_prefix_subtitle"
++            style="@style/default_text_style"
++            android:layout_width="0dp"
++            android:layout_height="wrap_content"
++            android:layout_marginStart="16dp"
++            android:layout_marginTop="2dp"
++            android:layout_marginEnd="16dp"
++            android:text="@string/settings_calls_incoming_add_prefix_subtitle"
++            android:textColor="@color/gray_main2_400"
++            android:textSize="12sp"
++            app:layout_constraintEnd_toEndOf="parent"
++            app:layout_constraintStart_toStartOf="parent"
++            app:layout_constraintTop_toBottomOf="@id/incoming_add_prefix_switch" />
++
++        <androidx.appcompat.widget.AppCompatTextView
++            android:id="@+id/batch_update_contacts_prefix_button"
++            style="@style/primary_dialog_button_label_style"
++            android:layout_width="0dp"
++            android:layout_height="38dp"
++            android:layout_marginStart="16dp"
++            android:layout_marginTop="10dp"
++            android:layout_marginEnd="16dp"
++            android:gravity="center"
++            android:includeFontPadding="false"
++            android:paddingTop="0dp"
++            android:paddingBottom="0dp"
++            android:text="@string/settings_calls_batch_contacts_prefix_button"
++            android:textSize="13sp"
++            app:layout_constraintEnd_toEndOf="parent"
++            app:layout_constraintStart_toStartOf="parent"
++            app:layout_constraintTop_toBottomOf="@id/incoming_add_prefix_subtitle" />
++
+         <androidx.appcompat.widget.AppCompatTextView
+             android:id="@+id/multi_server_mode_label"
+             style="@style/settings_title_padding_style"
+@@ -340,7 +399,7 @@
+             android:text="@string/settings_multi_server_mode_title"
+             app:layout_constraintEnd_toEndOf="parent"
+             app:layout_constraintStart_toStartOf="parent"
+-            app:layout_constraintTop_toBottomOf="@id/native_dialer_prefix_input" />
++            app:layout_constraintTop_toBottomOf="@id/batch_update_contacts_prefix_button" />
+ 
+         <androidx.appcompat.widget.AppCompatSpinner
+             android:id="@+id/multi_server_mode_spinner"
+diff --git a/app/src/main/res/values-zh-rCN/strings_incoming_prefix_and_contacts.xml b/app/src/main/res/values-zh-rCN/strings_incoming_prefix_and_contacts.xml
+new file mode 100644
+index 0000000..f1cd346
+--- /dev/null
++++ b/app/src/main/res/values-zh-rCN/strings_incoming_prefix_and_contacts.xml
+@@ -0,0 +1,32 @@
++<?xml version="1.0" encoding="utf-8"?>
++<resources>
++    <string name="settings_calls_incoming_add_prefix_title">来电号码附加自定义前缀</string>
++    <string name="settings_calls_incoming_add_prefix_subtitle">开启后系统通话记录回拨自动走 Linphone（单服与多服均生效）</string>
++    <string name="settings_calls_batch_contacts_prefix_button">批量修改通讯录前缀 / 正则</string>
++    <string name="contacts_batch_dialog_title">批量修改通讯录前缀</string>
++    <string name="contacts_batch_permission_required">请先在系统设置中授予 Linphone 通讯录读写权限</string>
++    <string name="contacts_batch_name_mode_label">人名筛选方式（不区分大小写）</string>
++    <string name="contacts_batch_name_mode_starts">开头匹配</string>
++    <string name="contacts_batch_name_mode_ends">结尾匹配</string>
++    <string name="contacts_batch_name_mode_contains">包含匹配</string>
++    <string name="contacts_batch_name_mode_regex">正则匹配</string>
++    <string name="contacts_batch_name_keyword_label">人名关键字 / 正则（留空则不限人名）</string>
++    <string name="contacts_batch_name_keyword_hint">默认 sip，可自由修改或清空</string>
++    <string name="contacts_batch_rewrite_mode_label">号码修改方式</string>
++    <string name="contacts_batch_rewrite_mode_prefix">前缀替换</string>
++    <string name="contacts_batch_rewrite_mode_sed">sed 正则替换</string>
++    <string name="contacts_batch_old_prefix_label">旧前缀（留空则直接给匹配号码加新前缀）</string>
++    <string name="contacts_batch_old_prefix_hint">如 99（可留空）</string>
++    <string name="contacts_batch_new_prefix_label">新前缀（留空则去除旧前缀）</string>
++    <string name="contacts_batch_new_prefix_hint">如 88（可留空）</string>
++    <string name="contacts_batch_sed_pattern_label">匹配正则 / sed 表达式</string>
++    <string name="contacts_batch_sed_pattern_hint">如 ^99(\d+)$ 或 s/^99(\d+)/88\1/</string>
++    <string name="contacts_batch_sed_replacement_label">替换为（兼容 \1 与 $1，完整 s/// 可留空）</string>
++    <string name="contacts_batch_sed_replacement_hint">如 88\1 或 88$1</string>
++    <string name="contacts_batch_scan_preview">扫描预览</string>
++    <string name="contacts_batch_need_filter">请至少填写人名筛选关键字或旧前缀</string>
++    <string name="contacts_batch_no_matches">未找到符合条件的联系人号码</string>
++    <string name="contacts_batch_preview_title">预览修改（共 %1$d 条）</string>
++    <string name="contacts_batch_confirm_apply">确认修改</string>
++    <string name="contacts_batch_apply_done">已更新 %1$d 条通讯录号码</string>
++</resources>
+diff --git a/app/src/main/res/values/strings_incoming_prefix_and_contacts.xml b/app/src/main/res/values/strings_incoming_prefix_and_contacts.xml
+new file mode 100644
+index 0000000..6b4fabc
+--- /dev/null
++++ b/app/src/main/res/values/strings_incoming_prefix_and_contacts.xml
+@@ -0,0 +1,32 @@
++<?xml version="1.0" encoding="utf-8"?>
++<resources>
++    <string name="settings_calls_incoming_add_prefix_title">Prepend custom prefix to incoming calls</string>
++    <string name="settings_calls_incoming_add_prefix_subtitle">Allows one-tap callback from native call log via Linphone</string>
++    <string name="settings_calls_batch_contacts_prefix_button">Batch update contacts prefix / regex</string>
++    <string name="contacts_batch_dialog_title">Batch Update Contacts Prefix</string>
++    <string name="contacts_batch_permission_required">Please grant Contacts read/write permission in system settings first</string>
++    <string name="contacts_batch_name_mode_label">Name filter mode (case-insensitive)</string>
++    <string name="contacts_batch_name_mode_starts">Starts with</string>
++    <string name="contacts_batch_name_mode_ends">Ends with</string>
++    <string name="contacts_batch_name_mode_contains">Contains</string>
++    <string name="contacts_batch_name_mode_regex">Regex match</string>
++    <string name="contacts_batch_name_keyword_label">Name keyword / regex (empty = any)</string>
++    <string name="contacts_batch_name_keyword_hint">Default sip, editable or clearable</string>
++    <string name="contacts_batch_rewrite_mode_label">Number rewrite mode</string>
++    <string name="contacts_batch_rewrite_mode_prefix">Prefix replace</string>
++    <string name="contacts_batch_rewrite_mode_sed">sed regex replace</string>
++    <string name="contacts_batch_old_prefix_label">Old prefix (empty = prepend new prefix)</string>
++    <string name="contacts_batch_old_prefix_hint">e.g. 99 (optional)</string>
++    <string name="contacts_batch_new_prefix_label">New prefix (empty = strip old prefix)</string>
++    <string name="contacts_batch_new_prefix_hint">e.g. 88 (optional)</string>
++    <string name="contacts_batch_sed_pattern_label">Match regex / sed expression</string>
++    <string name="contacts_batch_sed_pattern_hint">e.g. ^99(\d+)$ or s/^99(\d+)/88\1/</string>
++    <string name="contacts_batch_sed_replacement_label">Replacement (supports \1 &amp; $1)</string>
++    <string name="contacts_batch_sed_replacement_hint">e.g. 88\1 or 88$1</string>
++    <string name="contacts_batch_scan_preview">Scan &amp; Preview</string>
++    <string name="contacts_batch_need_filter">Please provide a name filter or old prefix</string>
++    <string name="contacts_batch_no_matches">No matching contact numbers found</string>
++    <string name="contacts_batch_preview_title">Preview changes (%1$d)</string>
++    <string name="contacts_batch_confirm_apply">Apply</string>
++    <string name="contacts_batch_apply_done">Updated %1$d contact numbers</string>
++</resources>
