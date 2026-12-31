@@ -422,7 +422,7 @@ index 0000000..58b39cb
 +    }
 +}
 diff --git a/app/src/main/java/org/linphone/ui/assistant/viewmodel/ThirdPartySipAccountLoginViewModel.kt b/app/src/main/java/org/linphone/ui/assistant/viewmodel/ThirdPartySipAccountLoginViewModel.kt
-index af8ad63..2b27e24 100644
+index af8ad63..e48a06a 100644
 --- a/app/src/main/java/org/linphone/ui/assistant/viewmodel/ThirdPartySipAccountLoginViewModel.kt
 +++ b/app/src/main/java/org/linphone/ui/assistant/viewmodel/ThirdPartySipAccountLoginViewModel.kt
 @@ -32,9 +32,11 @@ import org.linphone.core.AuthInfo
@@ -448,17 +448,16 @@ index af8ad63..2b27e24 100644
      val loginEnabled = MediatorLiveData<Boolean>()
  
      val registrationInProgress = MutableLiveData<Boolean>()
-@@ -223,16 +229,44 @@ class ThirdPartySipAccountLoginViewModel
+@@ -223,16 +229,56 @@ class ThirdPartySipAccountLoginViewModel
                  return@postOnCoreThread
              }
  
-+            val selectedTransport = transport.value.orEmpty().trim()
-+            val useModernAuth = modernAuthEnabled.value == true &&
-+                (selectedTransport.isEmpty() || selectedTransport.equals(TransportType.Tls.name, ignoreCase = true))
++            val targetDomain = domainAddress?.domain ?: domainValue
++            val useModernAuth = modernAuthEnabled.value == true
 +            val effectivePassword = if (useModernAuth) {
 +                registrationInProgress.postValue(true)
 +                val authRes = SipTlsAuthClient.login(
-+                    domain = domainAddress?.domain ?: domainValue,
++                    domain = targetDomain,
 +                    user = user,
 +                    password = password.value.orEmpty(),
 +                    totp = totpCode.value.orEmpty().trim()
@@ -470,20 +469,35 @@ index af8ad63..2b27e24 100644
 +                    accountLoginErrorEvent.postValue(Event(errMsg))
 +                    return@postOnCoreThread
 +                }
-+                Log.i("$TAG SIP-TLS modern auth succeeded, issued 256-bit SIP key for [$user@$domain]")
++                Log.i("$TAG SIP-TLS modern auth succeeded, issued 256-bit SIP key for [$user@$targetDomain]")
 +                authRes.sipSecret
 +            } else {
 +                password.value.orEmpty().trim()
++            }
++
++            // Purge any stale AuthInfo (e.g. old realm/ha1) for this user+domain before adding the new key
++            val staleAuthInfos = core.authInfoList.filter { existing ->
++                existing.username == user && (
++                    existing.domain.equals(targetDomain, ignoreCase = true) ||
++                        existing.realm.equals(targetDomain, ignoreCase = true) ||
++                        (domain.isNotEmpty() && (existing.domain.equals(domain, ignoreCase = true) || existing.realm.equals(domain, ignoreCase = true)))
++                    )
++            }
++            for (stale in staleAuthInfos) {
++                Log.i("$TAG Removing stale AuthInfo for [${stale.username}] realm=[${stale.realm}] domain=[${stale.domain}]")
++                core.removeAuthInfo(stale)
 +            }
 +
              newlyCreatedAuthInfo = Factory.instance().createAuthInfo(
                  user,
                  userId,
 -                password.value.orEmpty().trim(),
+-                null,
 +                effectivePassword,
                  null,
-                 null,
-                 domainAddress?.domain ?: domainValue
+-                domainAddress?.domain ?: domainValue
++                targetDomain,
++                targetDomain
              )
              core.addAuthInfo(newlyCreatedAuthInfo)
  
@@ -494,6 +508,44 @@ index af8ad63..2b27e24 100644
              val accountParams = core.createAccountParams()
  
              if (displayName.value.orEmpty().isNotEmpty()) {
+@@ -252,10 +298,14 @@ class ThirdPartySipAccountLoginViewModel
+                 null
+             }
+             if (outboundProxyAddress != null) {
+-                outboundProxyAddress.transport = when (transport.value.orEmpty().trim()) {
+-                    TransportType.Tcp.name.uppercase(Locale.getDefault()) -> TransportType.Tcp
+-                    TransportType.Tls.name.uppercase(Locale.getDefault()) -> TransportType.Tls
+-                    else -> TransportType.Udp
++                outboundProxyAddress.transport = if (useModernAuth) {
++                    TransportType.Tls
++                } else {
++                    when (transport.value.orEmpty().trim()) {
++                        TransportType.Tcp.name.uppercase(Locale.getDefault()) -> TransportType.Tcp
++                        TransportType.Tls.name.uppercase(Locale.getDefault()) -> TransportType.Tls
++                        else -> TransportType.Udp
++                    }
+                 }
+                 Log.i("$TAG Created outbound proxy server SIP address [${outboundProxyAddress.asStringUriOnly()}]")
+                 accountParams.routesAddresses = arrayOf(outboundProxyAddress)
+@@ -272,10 +322,14 @@ class ThirdPartySipAccountLoginViewModel
+             } else {
+                 outboundProxyAddress ?: domainAddress ?: Factory.instance().createAddress("sip:$domainWithoutSip")
+             }
+-            proxyServerAddress?.transport = when (transport.value.orEmpty().trim()) {
+-                TransportType.Tcp.name.uppercase(Locale.getDefault()) -> TransportType.Tcp
+-                TransportType.Tls.name.uppercase(Locale.getDefault()) -> TransportType.Tls
+-                else -> TransportType.Udp
++            proxyServerAddress?.transport = if (useModernAuth) {
++                TransportType.Tls
++            } else {
++                when (transport.value.orEmpty().trim()) {
++                    TransportType.Tcp.name.uppercase(Locale.getDefault()) -> TransportType.Tcp
++                    TransportType.Tls.name.uppercase(Locale.getDefault()) -> TransportType.Tls
++                    else -> TransportType.Udp
++                }
+             }
+             Log.i("$TAG Created proxy server SIP address [${proxyServerAddress?.asStringUriOnly()}]")
+             accountParams.serverAddress = proxyServerAddress
 diff --git a/app/src/main/java/org/linphone/ui/main/settings/SipAccountSecurityDialog.kt b/app/src/main/java/org/linphone/ui/main/settings/SipAccountSecurityDialog.kt
 new file mode 100644
 index 0000000..048e874
@@ -754,6 +806,59 @@ index ceec8bb..e2690a1 100644
          }
  
          binding.setOutboundProxyTooltipClickListener {
+diff --git a/app/src/main/java/org/linphone/ui/main/settings/viewmodel/AccountSettingsViewModel.kt b/app/src/main/java/org/linphone/ui/main/settings/viewmodel/AccountSettingsViewModel.kt
+index 386f2bc..138d69f 100644
+--- a/app/src/main/java/org/linphone/ui/main/settings/viewmodel/AccountSettingsViewModel.kt
++++ b/app/src/main/java/org/linphone/ui/main/settings/viewmodel/AccountSettingsViewModel.kt
+@@ -371,17 +371,41 @@ class AccountSettingsViewModel
+     fun updateAccountPassword(newPassword: String) {
+         coreContext.postOnCoreThread { core ->
+             if (::account.isInitialized) {
+-                val authInfo = account.findAuthInfo()
+-                if (authInfo != null) {
+-                    Log.i(
+-                        "$TAG Updating password for username [${authInfo.username}] using auth info [$authInfo]"
++                val identity = account.params.identityAddress
++                val user = identity?.username.orEmpty()
++                val domain = identity?.domain.orEmpty()
++                val existing = account.findAuthInfo()
++                val userId = existing?.userid ?: user
++                val realm = existing?.realm?.ifEmpty { domain } ?: domain
++                if (user.isNotEmpty() && domain.isNotEmpty()) {
++                    val staleList = core.authInfoList.filter { info ->
++                        info.username == user && (
++                            info.domain.equals(domain, ignoreCase = true) ||
++                                info.realm.equals(domain, ignoreCase = true) ||
++                                info.realm.equals(realm, ignoreCase = true)
++                            )
++                    }
++                    for (stale in staleList) {
++                        core.removeAuthInfo(stale)
++                    }
++                    val fresh = org.linphone.core.Factory.instance().createAuthInfo(
++                        user,
++                        userId,
++                        newPassword,
++                        null,
++                        realm,
++                        domain
+                     )
+-                    authInfo.password = newPassword
+-                    core.addAuthInfo(authInfo)
++                    Log.i("$TAG Replaced AuthInfo for [$user@$domain] realm=[$realm]")
++                    core.addAuthInfo(fresh)
++                    core.refreshRegisters()
++                } else if (existing != null) {
++                    existing.password = newPassword
++                    core.addAuthInfo(existing)
+                     core.refreshRegisters()
+                 } else {
+                     Log.w(
+-                        "$TAG Failed to find auth info for account [${account.params.identityAddress?.asStringUriOnly()}]"
++                        "$TAG Failed to find auth info for account [${identity?.asStringUriOnly()}]"
+                     )
+                 }
+             }
 diff --git a/app/src/main/res/layout/assistant_third_party_sip_account_login_fragment.xml b/app/src/main/res/layout/assistant_third_party_sip_account_login_fragment.xml
 index 53a1858..3ae427d 100644
 --- a/app/src/main/res/layout/assistant_third_party_sip_account_login_fragment.xml
