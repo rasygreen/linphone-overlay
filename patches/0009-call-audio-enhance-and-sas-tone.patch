@@ -1,0 +1,597 @@
+diff --git a/app/src/main/java/org/linphone/core/CallAudioEnhancementManager.kt b/app/src/main/java/org/linphone/core/CallAudioEnhancementManager.kt
+new file mode 100644
+index 0000000..4919a42
+--- /dev/null
++++ b/app/src/main/java/org/linphone/core/CallAudioEnhancementManager.kt
+@@ -0,0 +1,333 @@
++/*
++ * Call Audio Enhancement & ZRTP SAS Tone Manager
++ * - Default OFF: ZRTP SAS check required beep (600Hz double beep on call connect)
++ * - Default ON:  Android hardware NoiseSuppressor + AutomaticGainControl attached to active recording session
++ * - Default ON:  Linphone software Noise Gate ([sound] noisegate=1, ng_thres=0.03, ng_floorgain=0.01)
++ */
++package org.linphone.core
++
++import android.content.Context
++import android.media.AudioManager
++import android.media.AudioRecordingConfiguration
++import android.media.audiofx.AutomaticGainControl
++import android.media.audiofx.NoiseSuppressor
++import android.os.Build
++import android.os.Handler
++import android.os.Looper
++import androidx.annotation.AnyThread
++import androidx.annotation.WorkerThread
++import java.io.File
++import java.io.FileOutputStream
++import java.nio.ByteBuffer
++import java.nio.ByteOrder
++import java.util.concurrent.ConcurrentHashMap
++import org.linphone.core.tools.Log
++
++class CallAudioEnhancementManager(private val context: Context) {
++    companion object {
++        private const val TAG = "[AudioEnhance]"
++        private const val PREFS_NAME = "linphone_audio_enhance_prefs"
++        private const val KEY_SAS_CHECK_TONE_ENABLED = "sas_check_tone_enabled"
++        private const val KEY_HW_NS_AGC_ENABLED = "hw_ns_agc_enabled"
++        private const val KEY_NOISE_GATE_ENABLED = "noise_gate_enabled"
++
++        private const val SILENT_WAV_NAME = "silent_sas_tone.wav"
++        private const val SILENT_WAV_SAMPLE_RATE = 8000
++        private const val SILENT_WAV_SAMPLES = 160 // 20ms silence
++        private const val SILENT_WAV_TOTAL_BYTES = 44 + SILENT_WAV_SAMPLES * 2
++
++        private const val DEFAULT_NG_THRES = 0.03f
++        private const val DEFAULT_NG_FLOOR_GAIN = 0.01f
++    }
++
++    private data class AttachedEffects(
++        val ns: NoiseSuppressor?,
++        val agc: AutomaticGainControl?
++    ) {
++        fun release() {
++            try {
++                ns?.release()
++            } catch (_: Exception) {
++            }
++            try {
++                agc?.release()
++            } catch (_: Exception) {
++            }
++        }
++    }
++
++    private val prefs by lazy {
++        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
++    }
++
++    private val audioManager by lazy {
++        context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
++    }
++
++    private val mainHandler = Handler(Looper.getMainLooper())
++    private val attachedEffects = ConcurrentHashMap<Int, AttachedEffects>()
++    @Volatile
++    private var callbackRegistered = false
++    private var recordingCallback: AudioManager.AudioRecordingCallback? = null
++
++    private val delayedScanRunnable = Runnable {
++        if (isHwNoiseSuppressorEnabled()) {
++            scanAndAttachNow()
++        }
++    }
++
++    @AnyThread
++    fun isSasCheckToneEnabled(): Boolean = prefs.getBoolean(KEY_SAS_CHECK_TONE_ENABLED, false)
++
++    @AnyThread
++    fun setSasCheckToneEnabled(enabled: Boolean) {
++        prefs.edit().putBoolean(KEY_SAS_CHECK_TONE_ENABLED, enabled).apply()
++        Log.i("$TAG Updated sas_check_tone_enabled=[$enabled]")
++    }
++
++    @AnyThread
++    fun isHwNoiseSuppressorEnabled(): Boolean = prefs.getBoolean(KEY_HW_NS_AGC_ENABLED, true)
++
++    @AnyThread
++    fun setHwNoiseSuppressorEnabled(enabled: Boolean) {
++        prefs.edit().putBoolean(KEY_HW_NS_AGC_ENABLED, enabled).apply()
++        Log.i("$TAG Updated hw_ns_agc_enabled=[$enabled]")
++    }
++
++    @AnyThread
++    fun isNoiseGateEnabled(): Boolean = prefs.getBoolean(KEY_NOISE_GATE_ENABLED, true)
++
++    @AnyThread
++    fun setNoiseGateEnabled(enabled: Boolean) {
++        prefs.edit().putBoolean(KEY_NOISE_GATE_ENABLED, enabled).apply()
++        Log.i("$TAG Updated noise_gate_enabled=[$enabled]")
++    }
++
++    @WorkerThread
++    fun applyCoreSettings(core: Core) {
++        applySasTone(core)
++        applyNoiseGate(core)
++    }
++
++    @WorkerThread
++    fun applySasTone(core: Core) {
++        try {
++            if (isSasCheckToneEnabled()) {
++                core.setTone(ToneID.SasCheckRequired, null)
++                Log.i("$TAG SAS check required tone: enabled (SDK default)")
++            } else {
++                val silentWav = ensureSilentWavFile()
++                core.setTone(ToneID.SasCheckRequired, silentWav.absolutePath)
++                Log.i("$TAG SAS check required tone: muted via [${silentWav.absolutePath}]")
++            }
++        } catch (e: Exception) {
++            Log.w("$TAG Failed to configure SAS check tone: $e")
++        }
++    }
++
++    @WorkerThread
++    fun applyNoiseGate(core: Core) {
++        try {
++            val enabled = isNoiseGateEnabled()
++            core.config.setInt("sound", "noisegate", if (enabled) 1 else 0)
++            core.config.setFloat("sound", "ng_thres", DEFAULT_NG_THRES)
++            core.config.setFloat("sound", "ng_floorgain", DEFAULT_NG_FLOOR_GAIN)
++            Log.i("$TAG Applied noise gate: enabled=[$enabled] thres=[$DEFAULT_NG_THRES] floorgain=[$DEFAULT_NG_FLOOR_GAIN]")
++        } catch (e: Exception) {
++            Log.w("$TAG Failed to apply noise gate config: $e")
++        }
++    }
++
++    @WorkerThread
++    fun onCallStateChanged(core: Core, state: Call.State?) {
++        when (state) {
++            Call.State.Connected, Call.State.StreamsRunning -> {
++                if (isHwNoiseSuppressorEnabled()) {
++                    mainHandler.post {
++                        startRecordingMonitorAndScan()
++                    }
++                }
++            }
++            Call.State.End, Call.State.Released, Call.State.Error -> {
++                if (core.callsNb == 0) {
++                    mainHandler.post {
++                        stopRecordingMonitorAndReleaseAll()
++                    }
++                }
++            }
++            else -> {}
++        }
++    }
++
++    @AnyThread
++    fun onHwNoiseSuppressorToggled(core: Core, enabled: Boolean) {
++        mainHandler.post {
++            if (enabled) {
++                if (core.callsNb > 0) {
++                    startRecordingMonitorAndScan()
++                }
++            } else {
++                stopRecordingMonitorAndReleaseAll()
++            }
++        }
++    }
++
++    @AnyThread
++    fun onLastCallEnded() {
++        mainHandler.post {
++            stopRecordingMonitorAndReleaseAll()
++        }
++    }
++
++    @AnyThread
++    fun releaseAll() {
++        mainHandler.post {
++            stopRecordingMonitorAndReleaseAll()
++        }
++    }
++
++    private fun startRecordingMonitorAndScan() {
++        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return
++        val am = audioManager ?: return
++        if (!callbackRegistered) {
++            val cb = object : AudioManager.AudioRecordingCallback() {
++                override fun onRecordingConfigChanged(configs: List<AudioRecordingConfiguration>) {
++                    if (isHwNoiseSuppressorEnabled()) {
++                        attachToActiveSessions(configs)
++                    } else {
++                        releaseAllAttached()
++                    }
++                }
++            }
++            recordingCallback = cb
++            try {
++                am.registerAudioRecordingCallback(cb, mainHandler)
++                callbackRegistered = true
++            } catch (e: Exception) {
++                Log.w("$TAG Failed to register AudioRecordingCallback: $e")
++            }
++        }
++        scanAndAttachNow()
++        mainHandler.removeCallbacks(delayedScanRunnable)
++        mainHandler.postDelayed(delayedScanRunnable, 350L)
++        mainHandler.postDelayed(delayedScanRunnable, 1000L)
++    }
++
++    private fun scanAndAttachNow() {
++        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return
++        val am = audioManager ?: return
++        try {
++            val configs = am.activeRecordingConfigurations
++            attachToActiveSessions(configs)
++        } catch (e: Exception) {
++            Log.w("$TAG Failed to query activeRecordingConfigurations: $e")
++        }
++    }
++
++    private fun attachToActiveSessions(configs: List<AudioRecordingConfiguration>) {
++        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return
++        val activeIds = HashSet<Int>(configs.size)
++        for (cfg in configs) {
++            val sessionId = cfg.clientAudioSessionId
++            if (sessionId <= 0) continue
++            activeIds.add(sessionId)
++            if (attachedEffects.containsKey(sessionId)) continue
++
++            var ns: NoiseSuppressor? = null
++            var agc: AutomaticGainControl? = null
++            try {
++                if (NoiseSuppressor.isAvailable()) {
++                    ns = NoiseSuppressor.create(sessionId)
++                    ns?.enabled = true
++                }
++            } catch (e: Exception) {
++                Log.w("$TAG NoiseSuppressor.create($sessionId) failed: $e")
++                try {
++                    ns?.release()
++                } catch (_: Exception) {
++                }
++                ns = null
++            }
++
++            try {
++                if (AutomaticGainControl.isAvailable()) {
++                    agc = AutomaticGainControl.create(sessionId)
++                    agc?.enabled = true
++                }
++            } catch (e: Exception) {
++                Log.w("$TAG AutomaticGainControl.create($sessionId) failed: $e")
++                try {
++                    agc?.release()
++                } catch (_: Exception) {
++                }
++                agc = null
++            }
++
++            if (ns != null || agc != null) {
++                attachedEffects[sessionId] = AttachedEffects(ns, agc)
++                Log.i(
++                    "$TAG Attached effects to session=[$sessionId] src=[${cfg.clientAudioSource}] " +
++                        "ns=${ns?.enabled}(id=${ns?.id}) agc=${agc?.enabled}(id=${agc?.id})"
++                )
++            } else {
++                Log.w("$TAG No NS/AGC effect could be attached to session=[$sessionId]")
++            }
++        }
++
++        val stale = attachedEffects.keys.filter { it !in activeIds }
++        for (id in stale) {
++            attachedEffects.remove(id)?.release()
++        }
++    }
++
++    private fun stopRecordingMonitorAndReleaseAll() {
++        mainHandler.removeCallbacks(delayedScanRunnable)
++        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && callbackRegistered) {
++            val am = audioManager
++            val cb = recordingCallback
++            if (am != null && cb != null) {
++                try {
++                    am.unregisterAudioRecordingCallback(cb)
++                } catch (_: Exception) {
++                }
++            }
++            callbackRegistered = false
++            recordingCallback = null
++        }
++        releaseAllAttached()
++    }
++
++    private fun releaseAllAttached() {
++        if (attachedEffects.isEmpty()) return
++        val keys = attachedEffects.keys.toList()
++        for (id in keys) {
++            attachedEffects.remove(id)?.release()
++        }
++        Log.i("$TAG Released NS/AGC effects for ${keys.size} session(s)")
++    }
++
++    private fun ensureSilentWavFile(): File {
++        val file = File(context.filesDir, SILENT_WAV_NAME)
++        if (file.exists() && file.length() == SILENT_WAV_TOTAL_BYTES.toLong()) {
++            return file
++        }
++        val dataBytes = SILENT_WAV_SAMPLES * 2
++        val buf = ByteBuffer.allocate(SILENT_WAV_TOTAL_BYTES).order(ByteOrder.LITTLE_ENDIAN)
++        buf.put("RIFF".toByteArray(Charsets.US_ASCII))
++        buf.putInt(36 + dataBytes)
++        buf.put("WAVE".toByteArray(Charsets.US_ASCII))
++        buf.put("fmt ".toByteArray(Charsets.US_ASCII))
++        buf.putInt(16) // PCM chunk size
++        buf.putShort(1) // PCM format
++        buf.putShort(1) // mono
++        buf.putInt(SILENT_WAV_SAMPLE_RATE)
++        buf.putInt(SILENT_WAV_SAMPLE_RATE * 2) // byte rate
++        buf.putShort(2) // block align
++        buf.putShort(16) // bits per sample
++        buf.put("data".toByteArray(Charsets.US_ASCII))
++        buf.putInt(dataBytes)
++        // Remaining bytes are zero (silence)
++        FileOutputStream(file).use { it.write(buf.array()) }
++        return file
++    }
++}
+diff --git a/app/src/main/java/org/linphone/core/CoreContext.kt b/app/src/main/java/org/linphone/core/CoreContext.kt
+index 0b60b90..a9eabf6 100644
+--- a/app/src/main/java/org/linphone/core/CoreContext.kt
++++ b/app/src/main/java/org/linphone/core/CoreContext.kt
+@@ -95,6 +95,8 @@ class CoreContext
+ 
+     val customDnsProxyManager = CustomDnsProxyManager(context)
+ 
++    val callAudioEnhancementManager = CallAudioEnhancementManager(context)
++
+     @get:AnyThread
+     val sdkVersion: String by lazy {
+         val sdkVersion = context.getString(R.string.linphone_sdk_version)
+@@ -459,6 +461,7 @@ class CoreContext
+             nativeDialerTelecomManager.onCallStateChanged(core, call, currentState)
+             overlayRecordController.onCallStateChanged(core, call, currentState)
+             directP2PMuxManager.onCallStateChanged(call, currentState)
++            callAudioEnhancementManager.onCallStateChanged(core, currentState)
+             previousCallState = currentState
+         }
+ 
+@@ -491,6 +494,7 @@ class CoreContext
+             nativeDialerTelecomManager.onLastCallEnded()
+             overlayRecordController.onLastCallEnded(core)
+             directP2PMuxManager.onLastCallEnded()
++            callAudioEnhancementManager.onLastCallEnded()
+             val currentCamera = core.videoDevice
+             if (currentCamera != "FrontFacingCamera") {
+                 val frontFacing = core.videoDevicesList.find { it == "FrontFacingCamera" }
+@@ -852,6 +856,7 @@ class CoreContext
+         }
+         directP2PMuxManager.start(core)
+         customDnsProxyManager.start(core)
++        callAudioEnhancementManager.applyCoreSettings(core)
+         notificationsManager.onCoreStarted(core, oldVersion < 600000) // Re-create channels when migrating from a non 6.0 version
+         Log.i("$TAG Started contacts, telecom & notifications managers")
+ 
+diff --git a/app/src/main/java/org/linphone/ui/main/settings/fragment/SettingsFragment.kt b/app/src/main/java/org/linphone/ui/main/settings/fragment/SettingsFragment.kt
+index e7bd7a8..1d3a44e 100644
+--- a/app/src/main/java/org/linphone/ui/main/settings/fragment/SettingsFragment.kt
++++ b/app/src/main/java/org/linphone/ui/main/settings/fragment/SettingsFragment.kt
+@@ -260,6 +260,43 @@ class SettingsFragment : GenericMainFragment() {
+             )
+         }
+ 
++        val audioEnhance = coreContext.callAudioEnhancementManager
++        val sasCheckToneSwitch = binding.callsSettings.sasCheckToneSwitch
++        sasCheckToneSwitch.isChecked = audioEnhance.isSasCheckToneEnabled()
++        sasCheckToneSwitch.setOnCheckedChangeListener { _, isChecked ->
++            audioEnhance.setSasCheckToneEnabled(isChecked)
++            coreContext.postOnCoreThread { core ->
++                audioEnhance.applySasTone(core)
++            }
++        }
++        binding.callsSettings.sasCheckToneTitle.setOnClickListener {
++            sasCheckToneSwitch.isChecked = !sasCheckToneSwitch.isChecked
++        }
++
++        val hwNsAgcSwitch = binding.callsSettings.hwNsAgcSwitch
++        hwNsAgcSwitch.isChecked = audioEnhance.isHwNoiseSuppressorEnabled()
++        hwNsAgcSwitch.setOnCheckedChangeListener { _, isChecked ->
++            audioEnhance.setHwNoiseSuppressorEnabled(isChecked)
++            coreContext.postOnCoreThread { core ->
++                audioEnhance.onHwNoiseSuppressorToggled(core, isChecked)
++            }
++        }
++        binding.callsSettings.hwNsAgcTitle.setOnClickListener {
++            hwNsAgcSwitch.isChecked = !hwNsAgcSwitch.isChecked
++        }
++
++        val noiseGateSwitch = binding.callsSettings.noiseGateSwitch
++        noiseGateSwitch.isChecked = audioEnhance.isNoiseGateEnabled()
++        noiseGateSwitch.setOnCheckedChangeListener { _, isChecked ->
++            audioEnhance.setNoiseGateEnabled(isChecked)
++            coreContext.postOnCoreThread { core ->
++                audioEnhance.applyNoiseGate(core)
++            }
++        }
++        binding.callsSettings.noiseGateTitle.setOnClickListener {
++            noiseGateSwitch.isChecked = !noiseGateSwitch.isChecked
++        }
++
+         binding.callsSettings.overlayRecordPermission.setOnClickListener {
+             coreContext.overlayRecordController.openOverlayPermissionSettings(requireContext())
+         }
+diff --git a/app/src/main/res/layout/settings_calls.xml b/app/src/main/res/layout/settings_calls.xml
+index ed26eb9..3891434 100644
+--- a/app/src/main/res/layout/settings_calls.xml
++++ b/app/src/main/res/layout/settings_calls.xml
+@@ -387,6 +387,129 @@
+             app:layout_constraintStart_toStartOf="parent"
+             app:layout_constraintTop_toBottomOf="@id/incoming_add_prefix_subtitle" />
+ 
++        <androidx.appcompat.widget.AppCompatTextView
++            android:id="@+id/sas_check_tone_title"
++            style="@style/settings_title_style"
++            android:layout_width="0dp"
++            android:layout_height="wrap_content"
++            android:layout_marginStart="16dp"
++            android:layout_marginEnd="10dp"
++            android:ellipsize="end"
++            android:labelFor="@id/sas_check_tone_switch"
++            android:maxLines="2"
++            android:text="@string/settings_calls_sas_check_tone_title"
++            app:layout_constraintBottom_toBottomOf="@id/sas_check_tone_switch"
++            app:layout_constraintEnd_toStartOf="@id/sas_check_tone_switch"
++            app:layout_constraintStart_toStartOf="parent"
++            app:layout_constraintTop_toTopOf="@id/sas_check_tone_switch" />
++
++        <com.google.android.material.materialswitch.MaterialSwitch
++            android:id="@+id/sas_check_tone_switch"
++            style="@style/material_switch_style"
++            android:layout_width="wrap_content"
++            android:layout_height="wrap_content"
++            android:layout_marginTop="16dp"
++            android:layout_marginEnd="16dp"
++            app:layout_constraintEnd_toEndOf="parent"
++            app:layout_constraintTop_toBottomOf="@id/batch_update_contacts_prefix_button" />
++
++        <androidx.appcompat.widget.AppCompatTextView
++            android:id="@+id/sas_check_tone_subtitle"
++            style="@style/default_text_style"
++            android:layout_width="0dp"
++            android:layout_height="wrap_content"
++            android:layout_marginStart="16dp"
++            android:layout_marginTop="2dp"
++            android:layout_marginEnd="16dp"
++            android:text="@string/settings_calls_sas_check_tone_subtitle"
++            android:textColor="@color/gray_main2_400"
++            android:textSize="12sp"
++            app:layout_constraintEnd_toEndOf="parent"
++            app:layout_constraintStart_toStartOf="parent"
++            app:layout_constraintTop_toBottomOf="@id/sas_check_tone_switch" />
++
++        <androidx.appcompat.widget.AppCompatTextView
++            android:id="@+id/hw_ns_agc_title"
++            style="@style/settings_title_style"
++            android:layout_width="0dp"
++            android:layout_height="wrap_content"
++            android:layout_marginStart="16dp"
++            android:layout_marginEnd="10dp"
++            android:ellipsize="end"
++            android:labelFor="@id/hw_ns_agc_switch"
++            android:maxLines="2"
++            android:text="@string/settings_calls_hw_ns_agc_title"
++            app:layout_constraintBottom_toBottomOf="@id/hw_ns_agc_switch"
++            app:layout_constraintEnd_toStartOf="@id/hw_ns_agc_switch"
++            app:layout_constraintStart_toStartOf="parent"
++            app:layout_constraintTop_toTopOf="@id/hw_ns_agc_switch" />
++
++        <com.google.android.material.materialswitch.MaterialSwitch
++            android:id="@+id/hw_ns_agc_switch"
++            style="@style/material_switch_style"
++            android:layout_width="wrap_content"
++            android:layout_height="wrap_content"
++            android:layout_marginTop="14dp"
++            android:layout_marginEnd="16dp"
++            app:layout_constraintEnd_toEndOf="parent"
++            app:layout_constraintTop_toBottomOf="@id/sas_check_tone_subtitle" />
++
++        <androidx.appcompat.widget.AppCompatTextView
++            android:id="@+id/hw_ns_agc_subtitle"
++            style="@style/default_text_style"
++            android:layout_width="0dp"
++            android:layout_height="wrap_content"
++            android:layout_marginStart="16dp"
++            android:layout_marginTop="2dp"
++            android:layout_marginEnd="16dp"
++            android:text="@string/settings_calls_hw_ns_agc_subtitle"
++            android:textColor="@color/gray_main2_400"
++            android:textSize="12sp"
++            app:layout_constraintEnd_toEndOf="parent"
++            app:layout_constraintStart_toStartOf="parent"
++            app:layout_constraintTop_toBottomOf="@id/hw_ns_agc_switch" />
++
++        <androidx.appcompat.widget.AppCompatTextView
++            android:id="@+id/noise_gate_title"
++            style="@style/settings_title_style"
++            android:layout_width="0dp"
++            android:layout_height="wrap_content"
++            android:layout_marginStart="16dp"
++            android:layout_marginEnd="10dp"
++            android:ellipsize="end"
++            android:labelFor="@id/noise_gate_switch"
++            android:maxLines="2"
++            android:text="@string/settings_calls_noise_gate_title"
++            app:layout_constraintBottom_toBottomOf="@id/noise_gate_switch"
++            app:layout_constraintEnd_toStartOf="@id/noise_gate_switch"
++            app:layout_constraintStart_toStartOf="parent"
++            app:layout_constraintTop_toTopOf="@id/noise_gate_switch" />
++
++        <com.google.android.material.materialswitch.MaterialSwitch
++            android:id="@+id/noise_gate_switch"
++            style="@style/material_switch_style"
++            android:layout_width="wrap_content"
++            android:layout_height="wrap_content"
++            android:layout_marginTop="14dp"
++            android:layout_marginEnd="16dp"
++            app:layout_constraintEnd_toEndOf="parent"
++            app:layout_constraintTop_toBottomOf="@id/hw_ns_agc_subtitle" />
++
++        <androidx.appcompat.widget.AppCompatTextView
++            android:id="@+id/noise_gate_subtitle"
++            style="@style/default_text_style"
++            android:layout_width="0dp"
++            android:layout_height="wrap_content"
++            android:layout_marginStart="16dp"
++            android:layout_marginTop="2dp"
++            android:layout_marginEnd="16dp"
++            android:text="@string/settings_calls_noise_gate_subtitle"
++            android:textColor="@color/gray_main2_400"
++            android:textSize="12sp"
++            app:layout_constraintEnd_toEndOf="parent"
++            app:layout_constraintStart_toStartOf="parent"
++            app:layout_constraintTop_toBottomOf="@id/noise_gate_switch" />
++
+         <androidx.appcompat.widget.AppCompatTextView
+             android:id="@+id/multi_server_mode_label"
+             style="@style/settings_title_padding_style"
+@@ -399,7 +522,7 @@
+             android:text="@string/settings_multi_server_mode_title"
+             app:layout_constraintEnd_toEndOf="parent"
+             app:layout_constraintStart_toStartOf="parent"
+-            app:layout_constraintTop_toBottomOf="@id/batch_update_contacts_prefix_button" />
++            app:layout_constraintTop_toBottomOf="@id/noise_gate_subtitle" />
+ 
+         <androidx.appcompat.widget.AppCompatSpinner
+             android:id="@+id/multi_server_mode_spinner"
+diff --git a/app/src/main/res/values-zh-rCN/strings_audio_enhance.xml b/app/src/main/res/values-zh-rCN/strings_audio_enhance.xml
+new file mode 100644
+index 0000000..4f35c20
+--- /dev/null
++++ b/app/src/main/res/values-zh-rCN/strings_audio_enhance.xml
+@@ -0,0 +1,9 @@
++<?xml version="1.0" encoding="utf-8"?>
++<resources>
++    <string name="settings_calls_sas_check_tone_title">接通后 ZRTP 安全码提示音（嘟嘟音）</string>
++    <string name="settings_calls_sas_check_tone_subtitle">默认关闭；开启后未验证安全码的通话接通时会播放 600Hz 提示音</string>
++    <string name="settings_calls_hw_ns_agc_title">硬件通话降噪与自动增益（NS + AGC）</string>
++    <string name="settings_calls_hw_ns_agc_subtitle">默认开启；调用手机底层降噪与自动增益引擎过滤环境底噪</string>
++    <string name="settings_calls_noise_gate_title">软件静音噪声门限（Noise Gate）</string>
++    <string name="settings_calls_noise_gate_subtitle">默认开启；无人说话时压低麦克风底噪（下次通话生效）</string>
++</resources>
+diff --git a/app/src/main/res/values/strings_audio_enhance.xml b/app/src/main/res/values/strings_audio_enhance.xml
+new file mode 100644
+index 0000000..0100a6f
+--- /dev/null
++++ b/app/src/main/res/values/strings_audio_enhance.xml
+@@ -0,0 +1,9 @@
++<?xml version="1.0" encoding="utf-8"?>
++<resources>
++    <string name="settings_calls_sas_check_tone_title">ZRTP SAS check beep on connect</string>
++    <string name="settings_calls_sas_check_tone_subtitle">Disabled by default; plays a 600Hz double beep for unverified ZRTP calls</string>
++    <string name="settings_calls_hw_ns_agc_title">Hardware noise suppression &amp; AGC</string>
++    <string name="settings_calls_hw_ns_agc_subtitle">Enabled by default; attaches device NoiseSuppressor &amp; AGC to calls</string>
++    <string name="settings_calls_noise_gate_title">Software noise gate</string>
++    <string name="settings_calls_noise_gate_subtitle">Enabled by default; attenuates mic floor noise when silent</string>
++</resources>

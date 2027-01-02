@@ -65,7 +65,7 @@ jobs:
           set -euo pipefail
           REL_TITLE="${TITLE:-Linphone Android 6.2.12 Overlay ($TAG)}"
           cat > notes.md <<EOF
-          基于官方 **Linphone Android \`6.2.12\`**（SDK \`5.5.53\`）构建，包含以下 8 个增强补丁：
+          基于官方 **Linphone Android \`6.2.12\`**（SDK \`5.5.53\`）构建，包含以下 9 个增强补丁：
 
           - **\`0001-native-dialer-telecom.patch\`**：系统拨号盘 / Android Telecom 原生通话集成、呼出重定向角色、右边缘 L 手势与自定义前缀拨号
           - **\`0002-floating-call-recording-overlay.patch\`**：通话中悬浮窗一键录音按钮
@@ -75,6 +75,7 @@ jobs:
           - **\`0006-multi-server-dialing.patch\`**：单/多服务器拨号模式、可变服务器号位数（原子映射与超限校验）、映射表管理与来电/通话记录一键回拨闭环
           - **\`0007-sip-tls-modern-auth.patch\`**：SIP-TLS 现代认证登录（Argon2id + 可选 TOTP 2FA + 256-bit SIP 密钥自动轮换）、账号安全管理对话框（改密 / 启停 2FA / 重置密钥）、旧 \`AuthInfo\` 缓存清理及系统默认 DNS 下的 \`_sips._tcp\` SRV 回退解析
           - **\`0008-incoming-prefix-and-contacts-batch.patch\`**：来电号码附加自定义前缀开关（默认开启，单服与多服均生效，修复系统通话记录一键回拨）与通讯录号码批量前缀 / sed 正则修改工具（支持人名开头/结尾/包含/正则筛选，默认关键字 \`sip\`，支持勾选预览）
+          - **\`0009-call-audio-enhance-and-sas-tone.patch\`**：通话音频降噪增强（默认开启系统硬件 \`NoiseSuppressor\` + \`AGC\` 与软件噪声门限 \`noisegate\`）与 ZRTP 安全码 600Hz 嘟嘟提示音开关（默认关闭）
 
           ### 安装提示
           - 覆盖安装：\`adb install -r $APK_NAME\`
